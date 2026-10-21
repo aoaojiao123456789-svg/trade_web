@@ -1,0 +1,504 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import {
+  CandlestickSeries,
+  ColorType,
+  createChart,
+  createSeriesMarkers,
+  HistogramSeries,
+  LineSeries,
+  LineStyle,
+  type IChartApi,
+  type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type MouseEventParams,
+  type SeriesMarker,
+  type SeriesType,
+  type Time,
+  type UTCTimestamp,
+} from 'lightweight-charts'
+import type { KlineWithIndicators } from '@/api/kline'
+import type { BacktestTrade } from '@/api/strategy'
+import {
+  formatCompact,
+  formatIndicator,
+  formatPercent,
+  formatPrice,
+  toUtcDate,
+} from '@/utils/format'
+
+type MainIndicator = 'MA' | 'BOLL' | 'NONE'
+type SubIndicator = 'MACD' | 'KDJ' | 'NONE'
+type IndicatorKey = 'ma5' | 'ma10' | 'ma30' | 'ma60' | 'boll_upper' | 'boll_mid' | 'boll_lower'
+type SubKey = 'dif' | 'dea' | 'k' | 'd' | 'j'
+
+interface LineDef<K> {
+  key: K
+  label: string
+  color: string
+}
+
+const props = defineProps<{
+  klines: KlineWithIndicators[]
+  /** 回测买卖记录，传入后在K线上标记买卖点 */
+  trades?: BacktestTrade[]
+}>()
+
+const UP_COLOR = '#16c784'
+const DOWN_COLOR = '#ea3943'
+
+const MAIN_LINES: Record<Exclude<MainIndicator, 'NONE'>, LineDef<IndicatorKey>[]> = {
+  MA: [
+    { key: 'ma5', label: 'MA5', color: '#f0b90b' },
+    { key: 'ma10', label: 'MA10', color: '#a855f7' },
+    { key: 'ma30', label: 'MA30', color: '#3b82f6' },
+    { key: 'ma60', label: 'MA60', color: '#ec4899' },
+  ],
+  BOLL: [
+    { key: 'boll_upper', label: 'UP', color: '#a855f7' },
+    { key: 'boll_mid', label: 'MID', color: '#f0b90b' },
+    { key: 'boll_lower', label: 'LOW', color: '#3b82f6' },
+  ],
+}
+
+const SUB_LINES: Record<Exclude<SubIndicator, 'NONE'>, LineDef<SubKey>[]> = {
+  MACD: [
+    { key: 'dif', label: 'DIF', color: '#f0b90b' },
+    { key: 'dea', label: 'DEA', color: '#a855f7' },
+  ],
+  KDJ: [
+    { key: 'k', label: 'K', color: '#f0b90b' },
+    { key: 'd', label: 'D', color: '#3b82f6' },
+    { key: 'j', label: 'J', color: '#a855f7' },
+  ],
+}
+
+const mainOptions: { value: MainIndicator; label: string }[] = [
+  { value: 'MA', label: 'MA' },
+  { value: 'BOLL', label: 'BOLL' },
+  { value: 'NONE', label: '无' },
+]
+const subOptions: { value: SubIndicator; label: string }[] = [
+  { value: 'MACD', label: 'MACD' },
+  { value: 'KDJ', label: 'KDJ' },
+  { value: 'NONE', label: '无' },
+]
+
+const mainIndicator = ref<MainIndicator>('MA')
+const subIndicator = ref<SubIndicator>('MACD')
+
+const container = ref<HTMLDivElement>()
+const chart = shallowRef<IChartApi>()
+const candleSeries = shallowRef<ISeriesApi<'Candlestick'>>()
+const volumeSeries = shallowRef<ISeriesApi<'Histogram'>>()
+let mainSeries: ISeriesApi<SeriesType>[] = []
+let subSeries: ISeriesApi<SeriesType>[] = []
+let markers: ISeriesMarkersPluginApi<Time> | undefined
+const hovered = ref<KlineWithIndicators>()
+
+const byTime = computed(() => new Map(props.klines.map((k) => [k.start_time / 1000, k])))
+// 没有悬停时显示最后一根
+const legend = computed(() => hovered.value ?? props.klines[props.klines.length - 1])
+const tradeByTime = computed(() => new Map((props.trades ?? []).map((t) => [t.time, t])))
+const legendTrade = computed(() =>
+  legend.value ? tradeByTime.value.get(legend.value.start_time) : undefined,
+)
+const mainLegend = computed(() =>
+  mainIndicator.value === 'NONE' ? [] : MAIN_LINES[mainIndicator.value],
+)
+const subLegend = computed(() =>
+  subIndicator.value === 'NONE' ? [] : SUB_LINES[subIndicator.value],
+)
+
+const toTime = (k: KlineWithIndicators) => (k.start_time / 1000) as UTCTimestamp
+
+// null 转为空白点，线在指标未成形的位置断开
+function lineData(key: IndicatorKey | SubKey) {
+  return props.klines.map((k) => {
+    const v = k[key]
+    return v === null ? { time: toTime(k) } : { time: toTime(k), value: v }
+  })
+}
+
+const lineOptions = {
+  lineWidth: 1,
+  priceLineVisible: false,
+  lastValueVisible: false,
+  crosshairMarkerVisible: false,
+} as const
+
+function buildMain() {
+  const c = chart.value
+  if (!c) return
+  mainSeries.forEach((s) => c.removeSeries(s))
+  mainSeries = []
+  if (mainIndicator.value === 'NONE') return
+  for (const line of MAIN_LINES[mainIndicator.value]) {
+    const s = c.addSeries(LineSeries, { ...lineOptions, color: line.color })
+    s.setData(lineData(line.key))
+    mainSeries.push(s)
+  }
+}
+
+function buildSub() {
+  const c = chart.value
+  if (!c) return
+  subSeries.forEach((s) => c.removeSeries(s))
+  subSeries = []
+  while (c.panes().length > 1) c.removePane(1)
+  if (subIndicator.value === 'NONE') return
+
+  if (subIndicator.value === 'MACD') {
+    const hist = c.addSeries(HistogramSeries, { ...lineOptions }, 1)
+    hist.setData(
+      props.klines.map((k) =>
+        k.macd === null
+          ? { time: toTime(k) }
+          : { time: toTime(k), value: k.macd, color: k.macd >= 0 ? UP_COLOR : DOWN_COLOR },
+      ),
+    )
+    subSeries.push(hist)
+  }
+  for (const line of SUB_LINES[subIndicator.value]) {
+    const s = c.addSeries(LineSeries, { ...lineOptions, color: line.color }, 1)
+    s.setData(lineData(line.key))
+    subSeries.push(s)
+  }
+  if (subIndicator.value === 'KDJ') {
+    // 超买超卖参考线
+    for (const price of [80, 20]) {
+      subSeries[0]?.createPriceLine({
+        price,
+        color: 'rgba(138,147,166,0.5)',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+      })
+    }
+  }
+  const panes = c.panes()
+  panes[0]?.setStretchFactor(3)
+  panes[1]?.setStretchFactor(1)
+}
+
+// 买入：K线下方绿色向上箭头；卖出：K线上方红色向下箭头，附带本笔收益率
+function renderMarkers() {
+  const list: SeriesMarker<Time>[] = [...(props.trades ?? [])]
+    .sort((a, b) => a.time - b.time)
+    .map((t) =>
+      t.action === 'buy'
+        ? {
+            time: (t.time / 1000) as UTCTimestamp,
+            position: 'belowBar',
+            shape: 'arrowUp',
+            color: UP_COLOR,
+            text: '买',
+          }
+        : {
+            time: (t.time / 1000) as UTCTimestamp,
+            position: 'aboveBar',
+            shape: 'arrowDown',
+            color: DOWN_COLOR,
+            text: t.profit_rate === null ? '卖' : `卖 ${formatPercent(t.profit_rate)}`,
+          },
+    )
+  markers?.setMarkers(list)
+}
+
+function render() {
+  candleSeries.value?.setData(
+    props.klines.map((k) => ({
+      time: toTime(k),
+      open: k.open_price,
+      high: k.high_price,
+      low: k.low_price,
+      close: k.close_price,
+    })),
+  )
+  volumeSeries.value?.setData(
+    props.klines.map((k) => ({
+      time: toTime(k),
+      value: k.base_volume,
+      color: k.close_price >= k.open_price ? `${UP_COLOR}80` : `${DOWN_COLOR}80`,
+    })),
+  )
+  renderMarkers()
+  buildMain()
+  buildSub()
+  // autoSize 的尺寸在下一帧才生效，等布局完成后再铺满
+  requestAnimationFrame(() => chart.value?.timeScale().fitContent())
+}
+
+function onCrosshairMove(param: MouseEventParams) {
+  hovered.value = param.time === undefined ? undefined : byTime.value.get(param.time as number)
+}
+
+onMounted(() => {
+  if (!container.value) return
+  const c = createChart(container.value, {
+    autoSize: true,
+    layout: {
+      background: { type: ColorType.Solid, color: 'transparent' },
+      textColor: '#8a93a6',
+      attributionLogo: false,
+      panes: { separatorColor: 'rgba(138,147,166,0.25)' },
+    },
+    grid: {
+      vertLines: { color: 'rgba(138,147,166,0.12)' },
+      horzLines: { color: 'rgba(138,147,166,0.12)' },
+    },
+    rightPriceScale: { borderVisible: false },
+    timeScale: { borderVisible: false },
+    localization: { dateFormat: 'yyyy-MM-dd' },
+  })
+  candleSeries.value = c.addSeries(CandlestickSeries, {
+    upColor: UP_COLOR,
+    downColor: DOWN_COLOR,
+    borderVisible: false,
+    wickUpColor: UP_COLOR,
+    wickDownColor: DOWN_COLOR,
+  })
+  candleSeries.value.priceScale().applyOptions({ scaleMargins: { top: 0.12, bottom: 0.25 } })
+  markers = createSeriesMarkers(candleSeries.value, [], { zOrder: 'top' })
+
+  volumeSeries.value = c.addSeries(HistogramSeries, {
+    priceScaleId: 'volume',
+    priceFormat: { type: 'volume' },
+    lastValueVisible: false,
+    priceLineVisible: false,
+  })
+  c.priceScale('volume').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } })
+
+  c.subscribeCrosshairMove(onCrosshairMove)
+  chart.value = c
+  render()
+})
+
+onBeforeUnmount(() => {
+  chart.value?.unsubscribeCrosshairMove(onCrosshairMove)
+  chart.value?.remove()
+  chart.value = undefined
+})
+
+/** 定位到某一天（毫秒时间戳）：居中显示前后若干根K线并显示该日图例 */
+function focusTime(time: number) {
+  const c = chart.value
+  const idx = props.klines.findIndex((k) => k.start_time === time)
+  const k = props.klines[idx]
+  if (!c || !k || !candleSeries.value) return
+  const half = 30
+  c.timeScale().setVisibleLogicalRange({ from: idx - half, to: idx + half })
+  c.setCrosshairPosition(k.close_price, toTime(k), candleSeries.value)
+  hovered.value = k
+}
+
+defineExpose({ focusTime })
+
+watch(() => props.klines, render)
+watch(() => props.trades, renderMarkers)
+watch(mainIndicator, buildMain)
+watch(subIndicator, buildSub)
+</script>
+
+<template>
+  <div class="chart-wrap">
+    <div class="switches">
+      <div class="switch" role="group" aria-label="主图指标">
+        <span class="switch-label">主图</span>
+        <button
+          v-for="o in mainOptions"
+          :key="o.value"
+          type="button"
+          :class="{ active: mainIndicator === o.value }"
+          @click="mainIndicator = o.value"
+        >
+          {{ o.label }}
+        </button>
+      </div>
+      <div class="switch" role="group" aria-label="副图指标">
+        <span class="switch-label">副图</span>
+        <button
+          v-for="o in subOptions"
+          :key="o.value"
+          type="button"
+          :class="{ active: subIndicator === o.value }"
+          @click="subIndicator = o.value"
+        >
+          {{ o.label }}
+        </button>
+      </div>
+    </div>
+
+    <div class="chart-body">
+      <div v-if="legend" class="legend">
+        <div class="legend-row">
+          <span class="date">{{ toUtcDate(legend.start_time) }}</span>
+          <span
+            >开 <b>{{ formatPrice(legend.open_price) }}</b></span
+          >
+          <span
+            >高 <b>{{ formatPrice(legend.high_price) }}</b></span
+          >
+          <span
+            >低 <b>{{ formatPrice(legend.low_price) }}</b></span
+          >
+          <span>
+            收
+            <b :class="legend.close_price >= legend.open_price ? 'up' : 'down'">
+              {{ formatPrice(legend.close_price) }}
+            </b>
+          </span>
+          <span :class="legend.close_price >= legend.open_price ? 'up' : 'down'">
+            {{ formatPercent(legend.close_price / legend.open_price - 1) }}
+          </span>
+          <span
+            >量 <b>{{ formatCompact(legend.base_volume) }}</b></span
+          >
+        </div>
+        <div v-if="legendTrade" class="legend-row trade-row">
+          <span class="tag" :class="legendTrade.action">
+            {{ legendTrade.action === 'buy' ? '买入' : '卖出' }}
+          </span>
+          <span
+            >@ <b>{{ formatPrice(legendTrade.price) }}</b></span
+          >
+          <span
+            v-if="legendTrade.profit_rate !== null"
+            :class="legendTrade.profit_rate >= 0 ? 'up' : 'down'"
+          >
+            {{ formatPercent(legendTrade.profit_rate) }}
+          </span>
+          <span class="reason">{{ legendTrade.reason }}</span>
+        </div>
+        <div v-if="mainLegend.length" class="legend-row">
+          <span class="name">{{ mainIndicator === 'BOLL' ? 'BOLL(20,2)' : 'MA' }}</span>
+          <span v-for="l in mainLegend" :key="l.key" :style="{ color: l.color }">
+            {{ l.label }} {{ formatIndicator(legend[l.key]) }}
+          </span>
+        </div>
+        <div v-if="subLegend.length" class="legend-row">
+          <span class="name">{{ subIndicator === 'MACD' ? 'MACD(12,26,9)' : 'KDJ(9,3,3)' }}</span>
+          <span v-for="l in subLegend" :key="l.key" :style="{ color: l.color }">
+            {{ l.label }} {{ formatIndicator(legend[l.key]) }}
+          </span>
+          <span v-if="subIndicator === 'MACD'" :class="(legend.macd ?? 0) >= 0 ? 'up' : 'down'">
+            MACD {{ formatIndicator(legend.macd) }}
+          </span>
+        </div>
+      </div>
+      <div ref="container" class="chart" :class="{ 'with-sub': subIndicator !== 'NONE' }"></div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.chart-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 2px 4px 0;
+}
+.switch {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
+}
+.switch-label {
+  margin-right: 6px;
+  color: var(--text-muted);
+}
+.switch button {
+  padding: 3px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+.switch button:hover {
+  color: var(--text);
+}
+.switch button.active {
+  background: var(--hover);
+  color: var(--accent);
+  font-weight: 600;
+}
+.chart-body {
+  position: relative;
+}
+.chart {
+  height: 460px;
+}
+.chart.with-sub {
+  height: 600px;
+}
+.legend {
+  position: absolute;
+  top: 4px;
+  left: 8px;
+  right: 70px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.legend b {
+  color: var(--text);
+  font-weight: 500;
+}
+.legend .date,
+.legend .name {
+  color: var(--text);
+}
+.up,
+.legend b.up {
+  color: var(--up);
+}
+.down,
+.legend b.down {
+  color: var(--down);
+}
+.trade-row {
+  align-items: center;
+}
+.trade-row .reason {
+  color: var(--text);
+}
+.tag {
+  padding: 0 6px;
+  border-radius: 3px;
+  font-weight: 600;
+}
+.tag.buy {
+  color: var(--up);
+  background: color-mix(in srgb, var(--up) 16%, transparent);
+}
+.tag.sell {
+  color: var(--down);
+  background: color-mix(in srgb, var(--down) 16%, transparent);
+}
+@media (max-width: 640px) {
+  .chart {
+    height: 380px;
+  }
+  .chart.with-sub {
+    height: 500px;
+  }
+}
+</style>

@@ -1,0 +1,232 @@
+import { describe, it, expect } from 'vitest'
+import type { KlineWithIndicators } from '@/api/kline'
+import type { BacktestResult } from '@/api/strategy'
+import { buildBacktestReport } from '@/utils/backtestReport'
+
+const DAY = 86400000
+const T0 = Date.UTC(2026, 0, 1)
+
+function kline(i: number, close: number, high = close, low = close): KlineWithIndicators {
+  return {
+    id: i,
+    start_time: T0 + i * DAY,
+    close_time: T0 + (i + 1) * DAY - 1,
+    symbol: 'BTCUSDT',
+    interval: '1d',
+    open_price: close,
+    close_price: close,
+    high_price: high,
+    low_price: low,
+    base_volume: 1,
+    quote_volume: close,
+    taker_base_volume: 0,
+    taker_quote_volume: 0,
+    trade_count: 1,
+    ma5: null,
+    ma10: null,
+    ma30: 100,
+    ma60: null,
+    boll_upper: null,
+    boll_mid: null,
+    boll_lower: null,
+    dif: 1,
+    dea: 0.5,
+    macd: 1,
+    k: 50,
+    d: 50,
+    j: 50,
+  }
+}
+
+// 第1天100买入，持有期间最高130最低90，第3天120卖出；第4天110买入，区间结束仍持仓（最后收盘99）
+const klines = [
+  kline(0, 95),
+  kline(1, 100),
+  kline(2, 105, 130, 90),
+  kline(3, 120),
+  kline(4, 110),
+  kline(5, 99),
+]
+
+const result: BacktestResult = {
+  strategy_id: 'bull_24x',
+  strategy: 'test',
+  market: 'bull',
+  market_label: '牛市',
+  notes: ['复刻说明'],
+  rules: { indicators: 'i', buy: 'b', sell: 's', execution: '次日开盘价成交' },
+  options: { protective_stops: false },
+  reason_labels: { bull_momentum: '顺势追涨', bull_upper_tp: '牛市上轨止盈' },
+  indicator_labels: [
+    { key: 'close', label: '收盘' },
+    { key: 'ma60', label: 'MA60' },
+  ],
+  symbol: 'BTCUSDT',
+  start_time: T0,
+  end_time: T0 + 5 * DAY,
+  pending_signal: null,
+  trades: [
+    {
+      action: 'buy',
+      time: T0 + DAY,
+      signal_time: T0 + DAY - DAY,
+      indicators: { close: 100, ma60: 90 },
+      price: 100,
+      quantity: 10,
+      amount: 1000,
+      fee: 0,
+      reason_code: 'bull_momentum',
+      reason: 'b1',
+      profit: null,
+      profit_rate: null,
+    },
+    {
+      action: 'sell',
+      time: T0 + 3 * DAY,
+      signal_time: T0 + 3 * DAY - DAY,
+      indicators: { close: 100, ma60: 90 },
+      price: 120,
+      quantity: 10,
+      amount: 1200,
+      fee: 0,
+      reason_code: 'bull_upper_tp',
+      reason: 's1',
+      profit: 200,
+      profit_rate: 0.2,
+    },
+    {
+      action: 'buy',
+      time: T0 + 4 * DAY,
+      signal_time: T0 + 4 * DAY - DAY,
+      indicators: { close: 100, ma60: 90 },
+      price: 110,
+      quantity: 1200 / 110,
+      amount: 1200,
+      fee: 0,
+      reason_code: 'bull_momentum',
+      reason: 'b2',
+      profit: null,
+      profit_rate: null,
+    },
+  ],
+  summary: {
+    initial_capital: 1000,
+    fee_rate: 0,
+    total_fee: 0,
+    final_capital: 1200,
+    total_profit: 200,
+    total_return_rate: 0.2,
+    trade_count: 1,
+    win_count: 1,
+    win_rate: 1,
+    holding: true,
+    floating_profit: (1200 / 110) * (99 - 110),
+    floating_profit_rate: 99 / 110 - 1,
+    equity: (1200 / 110) * 99,
+    equity_return_rate: ((1200 / 110) * 99) / 1000 - 1,
+  },
+}
+
+describe('buildBacktestReport', () => {
+  const report = buildBacktestReport(result, klines)
+
+  it('配对买卖为完整交易', () => {
+    expect(report.round_trips).toHaveLength(2)
+    const [t1, t2] = report.round_trips
+    expect(t1).toMatchObject({
+      status: 'closed',
+      holding_days: 2,
+      profit: 200,
+      profit_rate: 0.2,
+      max_high: 130,
+      max_favorable_rate: 0.3,
+      min_low: 90,
+      max_adverse_rate: -0.1,
+    })
+    expect(t1!.entry.date).toBe('2026-01-02')
+    expect(t1!.exit!.date).toBe('2026-01-04')
+    // 指标快照取信号日（成交前一天）
+    expect(t1!.entry.signal_date).toBe('2026-01-01')
+    expect(t1!.entry.indicators?.close).toBe(95)
+    expect(t1!.entry.strategy_indicators).toEqual({ close: 100, ma60: 90 })
+    expect(t1!.exit!.signal_date).toBe('2026-01-03')
+    expect(t2!.status).toBe('open')
+    expect(t2!.exit).toBeNull()
+    expect(t2!.profit_rate).toBeCloseTo(99 / 110 - 1, 6)
+  })
+
+  it('逐日计算仓位、权益和回撤', () => {
+    const d = report.daily
+    expect(d.map((x) => x.position)).toEqual(['flat', 'long', 'long', 'flat', 'long', 'long'])
+    expect(d.map((x) => x.action)).toEqual(['', 'buy', '', 'sell', 'buy', ''])
+    expect(d[0]!.equity).toBe(1000)
+    expect(d[2]!.equity).toBe(1050)
+    expect(d[3]!.equity).toBe(1200)
+    expect(d[5]!.equity).toBeCloseTo((1200 / 110) * 99, 2)
+    expect(report.summary.max_drawdown).toBeCloseTo(99 / 110 - 1, 6)
+  })
+
+  it('汇总统计', () => {
+    const s = report.summary
+    expect(s.avg_profit_rate).toBeCloseTo(0.2)
+    expect(s.max_consecutive_losses).toBe(0)
+    expect(s.buy_and_hold_return_rate).toBeCloseTo(99 / 95 - 1, 6)
+    expect(s.exit_reason_stats).toEqual([
+      { reason_code: 'bull_upper_tp', label: '牛市上轨止盈', count: 1, wins: 1, total_profit: 200 },
+    ])
+    expect(report.meta.start_date).toBe('2026-01-01')
+    expect(report.strategy.rules.execution).toContain('次日开盘')
+    expect(report.strategy).toMatchObject({
+      id: 'bull_24x',
+      market_label: '牛市',
+      params: { options: { protective_stops: false } },
+      notes: ['复刻说明'],
+    })
+    expect(report.field_notes['strategy_indicators.ma60']).toBe('MA60')
+  })
+})
+
+describe('buildBacktestReport 手续费', () => {
+  // 费率 0.1%：第1天 100 买入，花 1000、扣 1，到手 9.99；区间结束仍持仓，最后收盘 120
+  const fee = 0.001
+  const r: BacktestResult = {
+    ...result,
+    trades: [
+      {
+        action: 'buy',
+        time: T0 + DAY,
+        signal_time: T0 + DAY - DAY,
+        indicators: { close: 100, ma60: 90 },
+        price: 100,
+        quantity: 9.99,
+        amount: 1000,
+        fee: 1,
+        reason_code: 'bull_momentum',
+        reason: 'b',
+        profit: null,
+        profit_rate: null,
+      },
+    ],
+    summary: { ...result.summary, fee_rate: fee, total_fee: 1, holding: true },
+  }
+  const k = [kline(0, 100), kline(1, 100), kline(2, 120)]
+  const report = buildBacktestReport(r, k)
+
+  it('未平仓按最后收盘价卖出并扣卖出手续费估算', () => {
+    const t = report.round_trips[0]!
+    // 9.99 * 120 = 1198.8，扣 1.1988 → 1197.6012，净收益 197.6012
+    expect(t.status).toBe('open')
+    expect(t.cost).toBe(1000)
+    expect(t.fee).toBeCloseTo(2.1988, 4)
+    expect(t.profit).toBeCloseTo(197.6, 2)
+    expect(t.profit_rate).toBeCloseTo(0.197601, 6)
+  })
+
+  it('每日权益按扣费后的变现价值计算', () => {
+    expect(report.daily[0]!.equity).toBe(1000)
+    expect(report.daily[1]!.equity).toBeCloseTo(9.99 * 100 * 0.999, 2)
+    expect(report.daily[2]!.equity).toBeCloseTo(1197.6, 2)
+    expect(report.strategy.params.fee_rate).toBe(fee)
+    expect(report.meta.notes.join()).toContain('0.001')
+  })
+})
