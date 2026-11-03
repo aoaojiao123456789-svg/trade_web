@@ -167,12 +167,33 @@ function operationSheet(r: BacktestReport): SheetDef {
   }
 }
 
+function regimeSheet(r: BacktestReport): SheetDef {
+  const rows: Row[] = [
+    header(['开始日', '结束日', '阶段', '天数', '涨跌幅']),
+    ...r.regimes.map<Row>((s) => [
+      toUtcDate(s.start_time),
+      toUtcDate(s.end_time),
+      s.label,
+      num(s.days, '0'),
+      pct(s.change_rate),
+    ]),
+  ]
+  return {
+    sheet: '市场阶段',
+    data: rows,
+    stickyRowsCount: 1,
+    columns: [12, 12, 10, 8, 10].map((width) => ({ width })),
+  }
+}
+
 function dailySheet(r: BacktestReport): SheetDef {
-  const titles = [...KLINE_COLUMNS.map((c) => c.title), '仓位', '操作', '权益', '回撤']
+  const regimeLabels = new Map(r.regimes.map((s) => [s.regime, s.label]))
+  const titles = [...KLINE_COLUMNS.map((c) => c.title), '阶段', '仓位', '操作', '权益', '回撤']
   const rows: Row[] = [
     header(titles),
     ...r.daily.map<Row>((d) => [
       ...KLINE_COLUMNS.map((c) => c.cell(d)),
+      text(d.regime ? regimeLabels.get(d.regime) : null),
       d.position === 'long' ? '持仓' : '空仓',
       d.action === 'buy' ? '买入' : d.action === 'sell' ? '卖出' : '',
       num(d.equity),
@@ -190,7 +211,13 @@ function dailySheet(r: BacktestReport): SheetDef {
 
 export async function exportReportExcel(report: BacktestReport) {
   await writeXlsx(
-    [summarySheet(report), roundTripSheet(report), operationSheet(report), dailySheet(report)],
+    [
+      summarySheet(report),
+      roundTripSheet(report),
+      operationSheet(report),
+      regimeSheet(report),
+      dailySheet(report),
+    ],
     reportFileName(report, 'xlsx'),
   )
 }

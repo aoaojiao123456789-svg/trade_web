@@ -98,6 +98,19 @@ export interface PendingSignal {
   indicators: StrategyIndicators
 }
 
+/** 区间内一段连续处于同一市场阶段的K线 */
+export interface RegimeSegment {
+  regime: 'bull' | 'bear' | 'range' | 'unknown'
+  label: string
+  /** 首根K线开盘时间（毫秒） */
+  start_time: number
+  /** 末根K线开盘时间（毫秒） */
+  end_time: number
+  days: number
+  /** 首根开盘到末根收盘的涨跌幅 */
+  change_rate: number
+}
+
 export interface BacktestResult {
   strategy_id: string
   strategy: string
@@ -115,6 +128,8 @@ export interface BacktestResult {
   trades: BacktestTrade[]
   summary: BacktestSummary
   pending_signal: PendingSignal | null
+  /** 区间内的市场阶段，按时间升序 */
+  regimes: RegimeSegment[]
 }
 
 export interface BacktestQuery extends DailyKlineQuery {
@@ -137,6 +152,24 @@ export function fetchBacktest(query: BacktestQuery, signal?: AbortSignal) {
   if (query.feeRate !== undefined) extra.fee_rate = String(query.feeRate)
   if (query.options?.length) extra.options = query.options.join(',')
   return request<BacktestResult>('/v1/strategy/backtest', query, signal, extra)
+}
+
+/** 某根K线（开盘时间，毫秒）所处的市场阶段 */
+export function regimeAt(regimes: RegimeSegment[], time: number) {
+  return regimes.find((s) => time >= s.start_time && time <= s.end_time)
+}
+
+const REGIME_TAGS: Partial<Record<RegimeSegment['regime'], string>> = {
+  bull: '牛',
+  bear: '熊',
+  range: '震',
+}
+
+/** K线图上买入标记下方的阶段文字，取信号日（决定买入的那天）所处的市场阶段，如「【震】」；数据不足时为空 */
+export function buyRegimeTag(trade: BacktestTrade, regimes: RegimeSegment[]) {
+  const regime = regimeAt(regimes, trade.signal_time)
+  const tag = regime && REGIME_TAGS[regime.regime]
+  return tag ? `【${tag}】` : ''
 }
 
 /** 原因代码的中文标签，未知代码原样返回 */

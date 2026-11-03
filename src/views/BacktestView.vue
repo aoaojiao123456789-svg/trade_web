@@ -47,6 +47,19 @@ const summary = computed(() => result.value?.summary)
 const rules = computed(() => result.value?.rules ?? null)
 const pending = computed(() => result.value?.pending_signal ?? null)
 const trades = computed(() => result.value?.trades ?? [])
+const regimes = computed(() => result.value?.regimes ?? [])
+const currentRegime = computed(() => regimes.value[regimes.value.length - 1])
+// 各阶段合计天数，数据不足的预热期不统计
+const regimeTotals = computed(() => {
+  const totals = new Map<string, { regime: string; label: string; days: number }>()
+  for (const s of regimes.value) {
+    if (s.regime === 'unknown') continue
+    const t = totals.get(s.regime) ?? { regime: s.regime, label: s.label, days: 0 }
+    t.days += s.days
+    totals.set(s.regime, t)
+  }
+  return [...totals.values()]
+})
 // 最后一笔是买入说明区间结束时仍持仓
 const openTradeIndex = computed(() => (summary.value?.holding ? trades.value.length - 1 : -1))
 
@@ -118,7 +131,7 @@ async function load() {
   }
 }
 
-// 点击操作记录，K线图定位到当天
+// 点击操作记录或市场阶段，K线图定位到那一天；操作记录定位到决定当天（信号日），买卖标记在这根K线上
 function focusTrade(time: number) {
   // 先滚动再定位，避免滚动时图表从鼠标下方划过触发悬停覆盖定位结果
   chartPanel.value?.scrollIntoView({ block: 'center' })
@@ -327,15 +340,45 @@ onMounted(async () => {
     </div>
 
     <div v-if="klines.length" ref="chartPanel" class="panel chart-panel">
-      <KlineChart ref="chart" :klines="klines" :trades="trades" />
+      <KlineChart ref="chart" :klines="klines" :trades="trades" :regimes="regimes" />
+    </div>
+
+    <div v-if="currentRegime" class="panel regimes">
+      <div class="regime-head">
+        <span>
+          区间末市场阶段
+          <span class="market-tag current" :class="currentRegime.regime">{{
+            currentRegime.label
+          }}</span>
+          <span class="muted">{{ toUtcDate(currentRegime.start_time) }} 起</span>
+        </span>
+        <span class="regime-totals">
+          <span v-for="t in regimeTotals" :key="t.regime">
+            <span class="dot" :class="t.regime"></span>{{ t.label }} {{ t.days }} 天
+          </span>
+        </span>
+      </div>
+      <div class="regime-strip" role="list" aria-label="市场阶段时间线">
+        <button
+          v-for="s in regimes"
+          :key="s.start_time"
+          type="button"
+          role="listitem"
+          class="regime-segment"
+          :class="s.regime"
+          :style="{ flexGrow: s.days }"
+          :title="`${s.label}：${toUtcDate(s.start_time)} ~ ${toUtcDate(s.end_time)}，${s.days} 天，涨跌 ${formatPercent(s.change_rate)}`"
+          @click="focusTrade(s.start_time)"
+        ></button>
+      </div>
     </div>
 
     <div class="panel table-wrap">
       <table class="data-table">
         <thead>
           <tr>
-            <th>成交日 (UTC)</th>
-            <th>信号日</th>
+            <th title="收盘时决定买卖的那天，K线图上的买卖标记在这一天">决定日 (UTC)</th>
+            <th title="市价单在决定日的次日开盘成交，价格与决定日收盘价几乎相同">成交日</th>
             <th class="center">操作</th>
             <th>成交价</th>
             <th>数量</th>
@@ -352,10 +395,10 @@ onMounted(async () => {
             :key="`${t.time}-${t.action}`"
             class="trade-row"
             title="点击在K线图上定位"
-            @click="focusTrade(t.time)"
+            @click="focusTrade(t.signal_time)"
           >
-            <td>{{ toUtcDate(t.time) }}</td>
-            <td class="muted">{{ toUtcDate(t.signal_time).slice(5) }}</td>
+            <td>{{ toUtcDate(t.signal_time) }}</td>
+            <td class="muted">{{ toUtcDate(t.time).slice(5) }}</td>
             <td class="center">
               <span class="tag" :class="t.action">{{ t.action === 'buy' ? '买入' : '卖出' }}</span>
             </td>
@@ -436,6 +479,68 @@ onMounted(async () => {
 .market-tag.bull {
   color: var(--up);
   background: color-mix(in srgb, var(--up) 14%, transparent);
+}
+.market-tag.bear {
+  color: var(--down);
+  background: color-mix(in srgb, var(--down) 14%, transparent);
+}
+.market-tag.current {
+  margin-left: 6px;
+}
+.regimes {
+  padding: 12px 16px;
+  font-size: 13px;
+}
+.regime-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  margin-bottom: 10px;
+}
+.regime-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  color: var(--text-muted);
+}
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 50%;
+}
+.regime-strip {
+  display: flex;
+  gap: 1px;
+  height: 18px;
+}
+.regime-segment {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+.regime-segment:hover {
+  opacity: 0.7;
+}
+.bull.dot,
+.bull.regime-segment {
+  background: var(--up);
+}
+.bear.dot,
+.bear.regime-segment {
+  background: var(--down);
+}
+.range.dot,
+.range.regime-segment {
+  background: var(--accent);
+}
+.unknown.regime-segment {
+  background: var(--border);
 }
 .source {
   margin-left: 8px;

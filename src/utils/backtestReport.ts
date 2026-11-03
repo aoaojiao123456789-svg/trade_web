@@ -1,11 +1,13 @@
 import type { KlineWithIndicators } from '@/api/kline'
 import {
   reasonLabel,
+  regimeAt,
   type BacktestResult,
   type IndicatorLabel,
   type BacktestTrade,
   type PendingSignal,
   type ReasonCode,
+  type RegimeSegment,
   type StrategyIndicators,
   type StrategyRules,
 } from '@/api/strategy'
@@ -61,6 +63,8 @@ export interface RoundTrip {
 }
 
 export interface DailyRow extends KlineRow {
+  /** 当天的市场阶段 */
+  regime: RegimeSegment['regime'] | null
   /** 当天收盘后的仓位 */
   position: 'long' | 'flat'
   /** 当天收盘时的操作 */
@@ -120,6 +124,8 @@ export interface BacktestReport {
   operations: BacktestTrade[]
   /** 区间最后一天收盘产生、尚未成交的信号 */
   pending_signal: PendingSignal | null
+  /** 区间内的市场阶段，按时间升序 */
+  regimes: RegimeSegment[]
   daily: DailyRow[]
   field_notes: Record<string, string>
 }
@@ -202,8 +208,10 @@ function buildDaily(result: BacktestResult, klines: KlineWithIndicators[]) {
     // 持仓时按当天收盘价卖出（扣卖出手续费）计算权益
     const equity = qty > 0 ? qty * k.close_price * (1 - feeRate) : cash
     peak = Math.max(peak, equity)
+    const regime = regimeAt(result.regimes, k.start_time)
     return {
       ...rows[i]!,
+      regime: regime?.regime ?? null,
       position: qty > 0 ? 'long' : 'flat',
       action: op?.action ?? '',
       equity: round(equity, 2)!,
@@ -304,6 +312,7 @@ export function buildBacktestReport(
     round_trips: roundTrips,
     operations: result.trades,
     pending_signal: result.pending_signal,
+    regimes: result.regimes,
     daily,
     field_notes: {
       'summary.total_return_rate': '已平仓交易的总收益率（复利，满仓滚动）',
@@ -318,6 +327,8 @@ export function buildBacktestReport(
         result.indicator_labels.map((l) => [`strategy_indicators.${l.key}`, l.label]),
       ),
       ...Object.fromEntries(Object.entries(KLINE_FIELD_NOTES).map(([k, v]) => [`daily.${k}`, v])),
+      'regimes.change_rate': '该阶段首根开盘到末根收盘的涨跌幅',
+      'daily.regime': '当天的市场阶段：bull=牛市，bear=熊市，range=震荡市，unknown=数据不足',
       'daily.equity': '当天收盘后的账户权益（持仓时按收盘价卖出并扣手续费估算）',
       'daily.drawdown': '权益相对历史最高点的回撤',
       reason_code: Object.entries(result.reason_labels)

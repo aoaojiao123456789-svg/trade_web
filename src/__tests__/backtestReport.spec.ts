@@ -65,6 +65,24 @@ const result: BacktestResult = {
   start_time: T0,
   end_time: T0 + 5 * DAY,
   pending_signal: null,
+  regimes: [
+    {
+      regime: 'range',
+      label: '震荡市',
+      start_time: T0,
+      end_time: T0 + 2 * DAY,
+      days: 3,
+      change_rate: 0.1,
+    },
+    {
+      regime: 'bull',
+      label: '牛市',
+      start_time: T0 + 3 * DAY,
+      end_time: T0 + 5 * DAY,
+      days: 3,
+      change_rate: -0.1,
+    },
+  ],
   trades: [
     {
       action: 'buy',
@@ -159,6 +177,8 @@ describe('buildBacktestReport', () => {
     const d = report.daily
     expect(d.map((x) => x.position)).toEqual(['flat', 'long', 'long', 'flat', 'long', 'long'])
     expect(d.map((x) => x.action)).toEqual(['', 'buy', '', 'sell', 'buy', ''])
+    expect(d.map((x) => x.regime)).toEqual(['range', 'range', 'range', 'bull', 'bull', 'bull'])
+    expect(report.regimes).toHaveLength(2)
     expect(d[0]!.equity).toBe(1000)
     expect(d[2]!.equity).toBe(1050)
     expect(d[3]!.equity).toBe(1200)

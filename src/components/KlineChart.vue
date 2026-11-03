@@ -18,7 +18,7 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts'
 import type { KlineWithIndicators } from '@/api/kline'
-import type { BacktestTrade } from '@/api/strategy'
+import { buyRegimeTag, type BacktestTrade, type RegimeSegment } from '@/api/strategy'
 import {
   formatCompact,
   formatIndicator,
@@ -42,6 +42,8 @@ const props = defineProps<{
   klines: KlineWithIndicators[]
   /** 回测买卖记录，传入后在K线上标记买卖点 */
   trades?: BacktestTrade[]
+  /** 市场阶段，传入后在买入标记上标注买入时所处的阶段 */
+  regimes?: RegimeSegment[]
 }>()
 
 const UP_COLOR = '#16c784'
@@ -99,9 +101,16 @@ const hovered = ref<KlineWithIndicators>()
 const byTime = computed(() => new Map(props.klines.map((k) => [k.start_time / 1000, k])))
 // 没有悬停时显示最后一根
 const legend = computed(() => hovered.value ?? props.klines[props.klines.length - 1])
-const tradeByTime = computed(() => new Map((props.trades ?? []).map((t) => [t.time, t])))
-const legendTrade = computed(() =>
-  legend.value ? tradeByTime.value.get(legend.value.start_time) : undefined,
+// 买卖标记在决定当天（信号日）的K线上；止损日可能同时有卖出和新的买入信号
+const tradesByDay = computed(() => {
+  const map = new Map<number, BacktestTrade[]>()
+  for (const t of props.trades ?? []) {
+    map.set(t.signal_time, [...(map.get(t.signal_time) ?? []), t])
+  }
+  return map
+})
+const legendTrades = computed(() =>
+  legend.value ? (tradesByDay.value.get(legend.value.start_time) ?? []) : [],
 )
 const mainLegend = computed(() =>
   mainIndicator.value === 'NONE' ? [] : MAIN_LINES[mainIndicator.value],
@@ -181,27 +190,33 @@ function buildSub() {
   panes[1]?.setStretchFactor(1)
 }
 
-// 买入：K线下方绿色向上箭头；卖出：K线上方红色向下箭头，附带本笔收益率
+// 标记在决定当天（信号日）的K线上，市价单在这根K线收盘时决定、以收盘价附近的次日开盘价成交
+// 买入：K线下方绿色向上箭头，再往下一行是买入时的市场阶段；卖出：K线上方红色向下箭头，附带本笔收益率
 function renderMarkers() {
-  const list: SeriesMarker<Time>[] = [...(props.trades ?? [])]
-    .sort((a, b) => a.time - b.time)
-    .map((t) =>
-      t.action === 'buy'
-        ? {
-            time: (t.time / 1000) as UTCTimestamp,
-            position: 'belowBar',
-            shape: 'arrowUp',
-            color: UP_COLOR,
-            text: '买',
-          }
-        : {
-            time: (t.time / 1000) as UTCTimestamp,
-            position: 'aboveBar',
-            shape: 'arrowDown',
-            color: DOWN_COLOR,
-            text: t.profit_rate === null ? '卖' : `卖 ${formatPercent(t.profit_rate)}`,
-          },
-    )
+  const list = [...(props.trades ?? [])]
+    .sort((a, b) => a.signal_time - b.signal_time)
+    .flatMap<SeriesMarker<Time>>((t) => {
+      const time = (t.signal_time / 1000) as UTCTimestamp
+      if (t.action === 'sell') {
+        return {
+          time,
+          position: 'aboveBar',
+          shape: 'arrowDown',
+          color: DOWN_COLOR,
+          text: t.profit_rate === null ? '卖' : `卖 ${formatPercent(t.profit_rate)}`,
+        }
+      }
+      const buy: SeriesMarker<Time> = {
+        time,
+        position: 'belowBar',
+        shape: 'arrowUp',
+        color: UP_COLOR,
+        text: '买',
+      }
+      const tag = buyRegimeTag(t, props.regimes ?? [])
+      // 标记文字不支持换行：同一天的标记会依次向下叠放，size 为 0 时只画文字
+      return tag ? [buy, { ...buy, size: 0, text: tag }] : buy
+    })
   markers?.setMarkers(list)
 }
 
@@ -288,14 +303,19 @@ function focusTime(time: number) {
   if (!c || !k || !candleSeries.value) return
   const half = 30
   c.timeScale().setVisibleLogicalRange({ from: idx - half, to: idx + half })
-  c.setCrosshairPosition(k.close_price, toTime(k), candleSeries.value)
   hovered.value = k
+  // 可见范围在下一帧才生效，提前定位十字线会按旧坐标落到别的K线上
+  requestAnimationFrame(() => {
+    if (chart.value !== c || !candleSeries.value) return
+    c.setCrosshairPosition(k.close_price, toTime(k), candleSeries.value)
+    hovered.value = k
+  })
 }
 
 defineExpose({ focusTime })
 
 watch(() => props.klines, render)
-watch(() => props.trades, renderMarkers)
+watch([() => props.trades, () => props.regimes], renderMarkers)
 watch(mainIndicator, buildMain)
 watch(subIndicator, buildSub)
 </script>
@@ -355,20 +375,17 @@ watch(subIndicator, buildSub)
             >量 <b>{{ formatCompact(legend.base_volume) }}</b></span
           >
         </div>
-        <div v-if="legendTrade" class="legend-row trade-row">
-          <span class="tag" :class="legendTrade.action">
-            {{ legendTrade.action === 'buy' ? '买入' : '卖出' }}
+        <div v-for="t in legendTrades" :key="`${t.time}-${t.action}`" class="legend-row trade-row">
+          <span class="tag" :class="t.action">
+            {{ t.action === 'buy' ? '买入' : '卖出' }}
           </span>
           <span
-            >@ <b>{{ formatPrice(legendTrade.price) }}</b></span
+            >{{ toUtcDate(t.time) }} 成交 @ <b>{{ formatPrice(t.price) }}</b></span
           >
-          <span
-            v-if="legendTrade.profit_rate !== null"
-            :class="legendTrade.profit_rate >= 0 ? 'up' : 'down'"
-          >
-            {{ formatPercent(legendTrade.profit_rate) }}
+          <span v-if="t.profit_rate !== null" :class="t.profit_rate >= 0 ? 'up' : 'down'">
+            {{ formatPercent(t.profit_rate) }}
           </span>
-          <span class="reason">{{ legendTrade.reason }}</span>
+          <span class="reason">{{ t.reason }}</span>
         </div>
         <div v-if="mainLegend.length" class="legend-row">
           <span class="name">{{ mainIndicator === 'BOLL' ? 'BOLL(20,2)' : 'MA' }}</span>

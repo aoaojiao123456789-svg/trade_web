@@ -1,7 +1,7 @@
 const DAY_MS = 24 * 60 * 60 * 1000
 
 /** 后端日线数据起始日期（与 trade_server 的 klineSyncStartTime 一致） */
-export const MIN_DATE = '2024-01-01'
+export const MIN_DATE = '2017-08-17'
 
 /** 毫秒时间戳 -> UTC 日期 yyyy-MM-dd（币安日线按 UTC 0 点切分） */
 export function toUtcDate(ms: number) {
