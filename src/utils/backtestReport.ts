@@ -1,5 +1,6 @@
 import type { KlineWithIndicators } from '@/api/kline'
 import {
+  isEntry,
   reasonLabel,
   regimeAt,
   type BacktestResult,
@@ -11,6 +12,10 @@ import {
   type RegimeSegment,
   type StrategyIndicators,
   type StrategyRules,
+  type Direction,
+  type RegimeFilter,
+  REGIME_FILTER_LABELS,
+  type TradeAction,
 } from '@/api/strategy'
 import { toUtcDate } from './format'
 import { compactDate, downloadJson } from './download'
@@ -39,26 +44,31 @@ interface TradeLeg {
   indicators: IndicatorSnapshot | null
 }
 
-/** 一次完整的买入→卖出（未卖出时 exit 为 null） */
+/** 一次完整的开仓→平仓（未平仓时 exit 为 null） */
 export interface RoundTrip {
   no: number
+  /** long 多单（买入→卖出），short 空单（开空→平空） */
+  side: 'long' | 'short'
   status: 'closed' | 'open'
   entry: TradeLeg
   exit: TradeLeg | null
   quantity: number
-  /** 买入花费资金（含买入手续费） */
+  /** 开仓投入资金（含手续费） */
   cost: number
-  /** 本笔双边手续费合计；持仓中为买入手续费 + 按最后收盘价估算的卖出手续费 */
+  /** 本笔双边手续费合计；持仓中为开仓手续费 + 按最后收盘价估算的平仓手续费 */
   fee: number
+  /** 空单的借币利息，持仓中为截至区间最后一天的累计；多单为 0 */
+  interest: number
+  /** 空单的资金费，正数为收到、负数为付出，持仓中为截至区间最后一天的累计；多单为 0 */
+  funding: number
   /** 持有天数（自然日） */
   holding_days: number
-  /** 扣除手续费后的净收益：已平仓为实现收益；持仓中为按区间最后收盘价卖出估算的浮动收益 */
+  /** 扣除手续费后的净收益：已平仓为实现收益；持仓中为按区间最后收盘价平仓估算的浮动收益 */
   profit: number
   profit_rate: number
-  /** 持仓期间（买入成交日起至卖出前）最高价及相对买入价的最大浮盈 */
+  /** 持仓期间（开仓成交日起至平仓前）的最高价、最低价，以及相对开仓价的最大浮盈、最大浮亏（空单方向相反） */
   max_high: number | null
   max_favorable_rate: number | null
-  /** 持仓期间最低价及相对买入价的最大浮亏 */
   min_low: number | null
   max_adverse_rate: number | null
 }
@@ -67,9 +77,9 @@ export interface DailyRow extends KlineRow {
   /** 当天的市场阶段 */
   regime: RegimeSegment['regime'] | null
   /** 当天收盘后的仓位 */
-  position: 'long' | 'flat'
-  /** 当天收盘时的操作 */
-  action: 'buy' | 'sell' | ''
+  position: 'long' | 'short' | 'flat'
+  /** 当天成交的操作，按顺序；反手时有两个 */
+  actions: TradeAction[]
   /** 当天收盘后的账户权益 */
   equity: number
   /** 权益相对历史最高点的回撤 */
@@ -92,12 +102,18 @@ export interface BacktestReport {
     market_label: string
     rules: StrategyRules
     /** 本次回测的手续费率与策略开关 */
-    params: { fee_rate: number; options: Record<string, boolean> }
+    params: {
+      fee_rate: number
+      stop_loss: number
+      direction: Direction
+      regime: RegimeFilter
+      options: Record<string, boolean>
+    }
     /** 复刻说明、与原脚本的差异 */
     notes: string[]
     /** 买卖原因代码 → 中文 */
     reason_labels: Record<ReasonCode, string>
-    /** 买入原因代码 → 买入类型（为什么买、打算怎么卖） */
+    /** 开仓原因代码 → 开仓类型（为什么开、打算怎么平） */
     entry_types: Record<ReasonCode, EntryType>
     /** strategy_indicators 中的字段说明 */
     indicator_labels: IndicatorLabel[]
@@ -114,7 +130,7 @@ export interface BacktestReport {
     buy_and_hold_return_rate: number | null
     /** 策略权益曲线的最大回撤 */
     max_drawdown: number
-    /** 按卖出原因统计 */
+    /** 按平仓原因统计 */
     exit_reason_stats: {
       reason_code: ReasonCode
       label: string
@@ -126,7 +142,7 @@ export interface BacktestReport {
   round_trips: RoundTrip[]
   operations: BacktestTrade[]
   /** 区间最后一天收盘产生、尚未成交的信号 */
-  pending_signal: PendingSignal | null
+  pending_signals: PendingSignal[]
   /** 区间内的市场阶段，按时间升序 */
   regimes: RegimeSegment[]
   daily: DailyRow[]
@@ -145,22 +161,41 @@ function leg(t: BacktestTrade, byTime: Map<number, KlineWithIndicators>): TradeL
   }
 }
 
+/** 空单一天的借币利息，按当天收盘市值计算（与后端一致）；多单为 0 */
+function dailyInterest(entry: BacktestTrade, price: number, shortRate: number) {
+  return entry.action === 'short' ? (entry.quantity * price * shortRate) / 365 : 0
+}
+
+/** 空单一天收到的资金费（每 8 小时结算一次，共 3 次），负数为付出；多单为 0 */
+function dailyFunding(entry: BacktestTrade, price: number, fundingRate: number) {
+  return entry.action === 'short' ? entry.quantity * price * fundingRate * 3 : 0
+}
+
+/** 按 price 平掉该仓位、扣除手续费后到手的资金；空单为 保证金 + 开平价差 + holding（资金费 - 利息） */
+function closeValue(entry: BacktestTrade, price: number, feeRate: number, holding: number) {
+  const fee = entry.quantity * price * feeRate
+  return entry.action === 'short'
+    ? Math.max(0, entry.quantity * (2 * entry.price - price) - fee + holding)
+    : entry.quantity * price - fee
+}
+
 function buildRoundTrips(result: BacktestResult, klines: KlineWithIndicators[]) {
   const byTime = new Map(klines.map((k) => [k.start_time, k]))
   const last = klines[klines.length - 1]
-  const feeRate = result.summary.fee_rate
+  const { fee_rate: feeRate, short_rate: shortRate, funding_rate: fundingRate } = result.summary
   const trips: RoundTrip[] = []
   const ops = result.trades
   for (let i = 0; i < ops.length; i++) {
     const buy = ops[i]!
-    if (buy.action !== 'buy') continue
-    const sell = ops[i + 1]?.action === 'sell' ? ops[i + 1]! : null
+    if (!isEntry(buy.action)) continue
+    const next = ops[i + 1]
+    const sell = next && !isEntry(next.action) ? next : null
+    const short = buy.action === 'short'
     const endTime = sell?.time ?? last?.start_time ?? buy.time
     const endPrice = sell?.price ?? last?.close_price ?? buy.price
-    // 买入在成交日开盘成交，持仓期间从成交日算起；市价卖出在开盘成交，卖出当天不计入，
-    // 止损卖出发生在盘中，卖出当天计入；未平仓计到区间最后一天
-    const sellIntraday =
-      !sell || sell.reason_code === 'breakeven_stop' || sell.reason_code === 'hard_stop'
+    // 开仓在成交日开盘成交，持仓期间从成交日算起；市价平仓在开盘成交，平仓当天不计入，
+    // 止损发生在盘中（信号日即成交日），当天计入；未平仓计到区间最后一天
+    const sellIntraday = !sell || sell.signal_time === sell.time
     const held = klines.filter(
       (k) =>
         k.start_time >= buy.time &&
@@ -168,24 +203,36 @@ function buildRoundTrips(result: BacktestResult, klines: KlineWithIndicators[]) 
     )
     const maxHigh = held.length ? Math.max(...held.map((k) => k.high_price)) : null
     const minLow = held.length ? Math.min(...held.map((k) => k.low_price)) : null
-    // 未平仓按最后收盘价卖出估算，扣除卖出手续费
+    // 未平仓按最后收盘价平仓估算，扣除平仓手续费
+    const favorable = short ? minLow : maxHigh
+    const adverse = short ? maxHigh : minLow
+    const moveRate = (p: number) => round((short ? -1 : 1) * (p / buy.price - 1))!
+    const interest =
+      sell?.interest ??
+      held.reduce((sum, k) => sum + dailyInterest(buy, k.close_price, shortRate), 0)
+    const funding =
+      sell?.funding ??
+      held.reduce((sum, k) => sum + dailyFunding(buy, k.close_price, fundingRate), 0)
     const exitFee = sell?.fee ?? buy.quantity * endPrice * feeRate
-    const proceeds = sell?.amount ?? buy.quantity * endPrice - exitFee
+    const proceeds = sell?.amount ?? closeValue(buy, endPrice, feeRate, funding - interest)
     trips.push({
       no: trips.length + 1,
+      side: short ? 'short' : 'long',
       status: sell ? 'closed' : 'open',
       entry: leg(buy, byTime),
       exit: sell ? leg(sell, byTime) : null,
       quantity: buy.quantity,
       cost: round(buy.amount, 2)!,
       fee: round(buy.fee + exitFee, 4)!,
+      interest: round(interest, 4)!,
+      funding: round(funding, 4)!,
       holding_days: Math.round((endTime - buy.time) / DAY_MS),
       profit: round(proceeds - buy.amount, 2)!,
       profit_rate: round(proceeds / buy.amount - 1)!,
       max_high: maxHigh,
-      max_favorable_rate: maxHigh === null ? null : round(maxHigh / buy.price - 1),
+      max_favorable_rate: favorable === null ? null : moveRate(favorable),
       min_low: minLow,
-      max_adverse_rate: minLow === null ? null : round(minLow / buy.price - 1),
+      max_adverse_rate: adverse === null ? null : moveRate(adverse),
     })
     if (sell) i++
   }
@@ -193,30 +240,38 @@ function buildRoundTrips(result: BacktestResult, klines: KlineWithIndicators[]) 
 }
 
 function buildDaily(result: BacktestResult, klines: KlineWithIndicators[]) {
-  const feeRate = result.summary.fee_rate
-  const opsByTime = new Map(result.trades.map((t) => [t.time, t]))
+  const { fee_rate: feeRate, short_rate: shortRate, funding_rate: fundingRate } = result.summary
+  // 反手、当天止损时同一天有多个操作
+  const opsByTime = new Map<number, BacktestTrade[]>()
+  for (const t of result.trades) {
+    opsByTime.set(t.time, [...(opsByTime.get(t.time) ?? []), t])
+  }
   let cash = result.summary.initial_capital
-  let qty = 0
+  let position: BacktestTrade | undefined
+  let holding = 0 // 当前空单累计的 资金费 - 利息
   let peak = cash
   const rows = toKlineRows(klines)
   return klines.map<DailyRow>((k, i) => {
-    const op = opsByTime.get(k.start_time)
-    if (op?.action === 'buy') {
-      qty = op.quantity
-      cash = 0
-    } else if (op?.action === 'sell') {
+    const ops = opsByTime.get(k.start_time) ?? []
+    for (const op of ops) {
+      position = isEntry(op.action) ? op : undefined
       cash = op.amount
-      qty = 0
+      holding = 0
     }
-    // 持仓时按当天收盘价卖出（扣卖出手续费）计算权益
-    const equity = qty > 0 ? qty * k.close_price * (1 - feeRate) : cash
+    if (position) {
+      holding +=
+        dailyFunding(position, k.close_price, fundingRate) -
+        dailyInterest(position, k.close_price, shortRate)
+    }
+    // 持仓时按当天收盘价平仓（扣平仓手续费）计算权益
+    const equity = position ? closeValue(position, k.close_price, feeRate, holding) : cash
     peak = Math.max(peak, equity)
     const regime = regimeAt(result.regimes, k.start_time)
     return {
       ...rows[i]!,
       regime: regime?.regime ?? null,
-      position: qty > 0 ? 'long' : 'flat',
-      action: op?.action ?? '',
+      position: !position ? 'flat' : position.action === 'short' ? 'short' : 'long',
+      actions: ops.map((op) => op.action),
       equity: round(equity, 2)!,
       drawdown: round(equity / peak - 1)!,
     }
@@ -294,9 +349,10 @@ export function buildBacktestReport(
         '数据源为币安现货日K线，日期按 UTC 切分',
         `策略：${result.market_label}策略「${result.strategy}」，规则见 strategy.rules，复刻说明见 strategy.notes`,
         '所有比率字段均为小数，例如 0.05 表示 5%',
-        `信号在K线收盘时产生，市价单在次日开盘价成交（与 TradingView 一致）；买卖各收 ${result.summary.fee_rate} 手续费，所有收益/权益均为扣费后净值；未计滑点`,
+        `信号在K线收盘时产生，市价单在次日开盘价成交（与 TradingView 一致）；开平各收 ${result.summary.fee_rate} 手续费，所有收益/权益均为扣费后净值；未计滑点`,
         'strategy_indicators 为策略自身使用的 TradingView 口径指标（字段见 strategy.indicator_labels），MACD 柱 delta = MACD - signal',
         'daily 及 indicators 为通用指标：MACD 柱为国内口径 2*(DIF-DEA)，BOLL(20,2) 为固定 2 倍标准差',
+        `交易方向：${{ both: '多空都做', long: '只做多', short: '只做空' }[result.direction]}；市场阶段：${REGIME_FILTER_LABELS[result.regime]}${result.regime === 'all' ? '' : '（只在该阶段开仓，平仓规则不变，可能在其他阶段平仓）'}；止损：${result.stop_loss ? `${+(result.stop_loss * 100).toFixed(3)}%` : '无'}；空单按 1 倍、不加杠杆计算，资金费率每 8 小时 ${+(result.summary.funding_rate * 100).toFixed(4)}%（固定值，正数空单收钱、负数付钱），${result.summary.short_rate ? `借币年利率 ${+(result.summary.short_rate * 100).toFixed(3)}%，每天计息、平仓时扣除` : '未计借币利息'}`,
         'round_trips 为配对后的完整交易，status=open 表示区间结束时仍持仓，profit 为浮动收益',
       ],
     },
@@ -306,7 +362,13 @@ export function buildBacktestReport(
       market: result.market,
       market_label: result.market_label,
       rules: result.rules,
-      params: { fee_rate: result.summary.fee_rate, options: result.options },
+      params: {
+        fee_rate: result.summary.fee_rate,
+        stop_loss: result.stop_loss,
+        direction: result.direction,
+        regime: result.regime,
+        options: result.options,
+      },
       notes: result.notes,
       reason_labels: result.reason_labels,
       entry_types: result.entry_types ?? {},
@@ -315,7 +377,7 @@ export function buildBacktestReport(
     summary: buildSummary(result, roundTrips, daily, klines),
     round_trips: roundTrips,
     operations: result.trades,
-    pending_signal: result.pending_signal,
+    pending_signals: result.pending_signals,
     regimes: result.regimes,
     daily,
     field_notes: {
@@ -323,9 +385,13 @@ export function buildBacktestReport(
       'summary.equity_return_rate': '含未平仓浮动盈亏的总收益率',
       'summary.win_rate': '盈利笔数 / 已平仓笔数（按扣费后净收益判断盈亏）',
       'summary.total_fee': '累计支付的手续费',
+      'summary.funding_rate': '做空资金费率（每 8 小时），正数空单收钱、负数付钱',
+      'summary.total_funding': '累计收到的资金费，负数为付出，含未平仓部分',
+      'summary.short_rate': '借币年利率，按持仓市值每天计息',
+      'summary.total_interest': '累计借币利息，含未平仓部分',
       'summary.max_drawdown': '每日收盘权益相对历史最高点的最大回撤（负数）',
-      'round_trips.max_favorable_rate': '持仓期间最高价相对买入价的最大浮盈，可判断是否卖得太晚',
-      'round_trips.max_adverse_rate': '持仓期间最低价相对买入价的最大浮亏，可判断止损是否合适',
+      'round_trips.max_favorable_rate': '持仓期间相对开仓价的最大浮盈，可判断是否平得太晚',
+      'round_trips.max_adverse_rate': '持仓期间相对开仓价的最大浮亏，可判断止损是否合适',
       'round_trips.*.signal_date': '产生信号的日期；市价单在次日开盘成交，止损单在当日盘中成交',
       ...Object.fromEntries(
         result.indicator_labels.map((l) => [`strategy_indicators.${l.key}`, l.label]),
@@ -333,13 +399,13 @@ export function buildBacktestReport(
       ...Object.fromEntries(Object.entries(KLINE_FIELD_NOTES).map(([k, v]) => [`daily.${k}`, v])),
       'regimes.change_rate': '该阶段首根开盘到末根收盘的涨跌幅',
       'daily.regime': '当天的市场阶段：bull=牛市，bear=熊市，range=震荡市，unknown=数据不足',
-      'daily.equity': '当天收盘后的账户权益（持仓时按收盘价卖出并扣手续费估算）',
+      'daily.equity': '当天收盘后的账户权益（持仓时按收盘价平仓并扣手续费估算）',
       'daily.drawdown': '权益相对历史最高点的回撤',
       reason_code: Object.entries(result.reason_labels)
         .map(([k, v]) => `${k}=${v}`)
         .join('; '),
       'strategy.entry_types':
-        '买入原因代码对应的买入类型：label 为类型名，why 说明为什么买、打算怎么卖',
+        '开仓原因代码对应的开仓类型：label 为类型名，why 说明为什么开、打算怎么平',
     },
   }
 }

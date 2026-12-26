@@ -19,8 +19,10 @@ import {
 } from 'lightweight-charts'
 import type { KlineWithIndicators } from '@/api/kline'
 import {
+  ACTION_LABELS,
   buyRegimeTag,
   entryType,
+  isEntry,
   type BacktestTrade,
   type EntryType,
   type ReasonCode,
@@ -49,9 +51,9 @@ const props = defineProps<{
   klines: KlineWithIndicators[]
   /** 回测买卖记录，传入后在K线上标记买卖点 */
   trades?: BacktestTrade[]
-  /** 市场阶段，传入后在买入标记上标注买入时所处的阶段 */
+  /** 市场阶段，传入后在开仓标记上标注开仓时所处的阶段 */
   regimes?: RegimeSegment[]
-  /** 买入类型，传入后在买入标记和图例上标注，如「超跌单」 */
+  /** 开仓类型，传入后在开仓标记和图例上标注，如「超跌单」 */
   entryTypes?: Record<ReasonCode, EntryType>
 }>()
 
@@ -200,32 +202,32 @@ function buildSub() {
 }
 
 // 标记在决定当天（信号日）的K线上，市价单在这根K线收盘时决定、以收盘价附近的次日开盘价成交
-// 买入：K线下方绿色向上箭头，附带买入类型，再往下一行是买入时的市场阶段；卖出：K线上方红色向下箭头，附带本笔收益率
+// 买入（开多、平空）：K线下方绿色向上箭头；卖出（平多、开空）：K线上方红色向下箭头
+// 开仓附带开仓类型，再往外一行是当时的市场阶段；平仓附带本笔收益率
 function renderMarkers() {
   const list = [...(props.trades ?? [])]
     .sort((a, b) => a.signal_time - b.signal_time)
     .flatMap<SeriesMarker<Time>>((t) => {
       const time = (t.signal_time / 1000) as UTCTimestamp
-      if (t.action === 'sell') {
+      const up = t.action === 'buy' || t.action === 'cover'
+      const base = {
+        time,
+        position: up ? 'belowBar' : 'aboveBar',
+        shape: up ? 'arrowUp' : 'arrowDown',
+        color: up ? UP_COLOR : DOWN_COLOR,
+      } as const
+      const name = { buy: '买', sell: '卖', short: '空', cover: '平' }[t.action]
+      if (!isEntry(t.action)) {
         return {
-          time,
-          position: 'aboveBar',
-          shape: 'arrowDown',
-          color: DOWN_COLOR,
-          text: t.profit_rate === null ? '卖' : `卖 ${formatPercent(t.profit_rate)}`,
+          ...base,
+          text: t.profit_rate === null ? name : `${name} ${formatPercent(t.profit_rate)}`,
         }
       }
       const type = entryType(props.entryTypes, t)
-      const buy: SeriesMarker<Time> = {
-        time,
-        position: 'belowBar',
-        shape: 'arrowUp',
-        color: UP_COLOR,
-        text: type ? `买 ${type.label}` : '买',
-      }
+      const entry: SeriesMarker<Time> = { ...base, text: type ? `${name} ${type.label}` : name }
       const tag = buyRegimeTag(t, props.regimes ?? [])
-      // 标记文字不支持换行：同一天的标记会依次向下叠放，size 为 0 时只画文字
-      return tag ? [buy, { ...buy, size: 0, text: tag }] : buy
+      // 标记文字不支持换行：同一天的标记会依次向外叠放，size 为 0 时只画文字
+      return tag ? [entry, { ...entry, size: 0, text: tag }] : entry
     })
   markers?.setMarkers(list)
 }
@@ -387,7 +389,7 @@ watch(subIndicator, buildSub)
         </div>
         <div v-for="t in legendTrades" :key="`${t.time}-${t.action}`" class="legend-row trade-row">
           <span class="tag" :class="t.action">
-            {{ t.action === 'buy' ? '买入' : '卖出' }}
+            {{ ACTION_LABELS[t.action] }}
           </span>
           <span
             >{{ toUtcDate(t.time) }} 成交 @ <b>{{ formatPrice(t.price) }}</b></span
@@ -516,11 +518,13 @@ watch(subIndicator, buildSub)
   border-radius: 3px;
   font-weight: 600;
 }
-.tag.buy {
+.tag.buy,
+.tag.cover {
   color: var(--up);
   background: color-mix(in srgb, var(--up) 16%, transparent);
 }
-.tag.sell {
+.tag.sell,
+.tag.short {
   color: var(--down);
   background: color-mix(in srgb, var(--down) 16%, transparent);
 }

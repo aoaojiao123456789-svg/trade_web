@@ -4,11 +4,16 @@ import { useRoute, useRouter } from 'vue-router'
 import RangeToolbar from '@/components/RangeToolbar.vue'
 import KlineChart from '@/components/KlineChart.vue'
 import {
+  ACTION_LABELS,
   entryType,
   fetchBacktest,
   fetchStrategies,
+  isEntry,
   reasonLabel,
   type BacktestResult,
+  type Direction,
+  type RegimeFilter,
+  REGIME_FILTER_LABELS,
   type StrategyInfo,
 } from '@/api/strategy'
 import { fetchDailyKlineIndicators, type KlineWithIndicators } from '@/api/kline'
@@ -26,11 +31,50 @@ const endDate = ref('')
 const capital = ref(10000)
 // 单边手续费率（百分比），币安现货普通用户 0.1%，BNB 抵扣后 0.075%
 const feePercent = ref(0.1)
+// 止损比例（百分比），0 为不止损
+const stopPercent = ref(10)
+// 做空资金费率（百分比，每 8 小时）：正数空单收钱，负数付钱。空单做永续、多单做现货，所以只算空单
+const fundingPercent = ref(0.01)
+// 借币年利率（百分比），用现货杠杆借币做空时才有；0 为不计
+const shortRatePercent = ref(0)
+
+// 多空筛选（记录在地址栏 ?direction=）。只看一个方向时后端只按该方向重新回测，收益率、胜率都只算这个方向
+const DIRECTIONS: { value: Direction; label: string }[] = [
+  { value: 'both', label: '多空都看' },
+  { value: 'long', label: '只看多单' },
+  { value: 'short', label: '只看空单' },
+]
+const wantedDirection = ref<Direction>(
+  DIRECTIONS.find((d) => d.value === route.query.direction)?.value ?? 'both',
+)
 
 // 策略列表与当前策略（记录在地址栏 ?strategy=，刷新后保持）
 const strategies = ref<StrategyInfo[]>([])
 const strategyId = ref('')
 const strategyInfo = computed(() => strategies.value.find((s) => s.id === strategyId.value))
+// 只支持一个方向的策略（如牛市策略只做多）固定用该方向，切回其他策略时恢复用户的选择
+const supportsDirection = (d: Direction) => {
+  const supported = strategyInfo.value?.directions ?? []
+  return d === 'both' ? supported.length > 1 : supported.includes(d)
+}
+const direction = computed<Direction>(() =>
+  supportsDirection(wantedDirection.value)
+    ? wantedDirection.value
+    : (strategyInfo.value?.directions[0] ?? 'both'),
+)
+// 阶段筛选（记录在地址栏 ?regime=）。后端只在该阶段开仓并重新回测；开仓后仍按原规则平仓，可能拿到其他阶段
+const REGIMES = Object.entries(REGIME_FILTER_LABELS) as [RegimeFilter, string][]
+const wantedRegime = ref<RegimeFilter>(
+  REGIMES.find(([value]) => value === route.query.regime)?.[0] ?? 'all',
+)
+// 牛市阶段只做多、熊市阶段只做空，方向相反时没有交易
+const conflicts = (r: RegimeFilter, d: Direction) =>
+  (r === 'bull' && d === 'short') || (r === 'bear' && d === 'long')
+const supportsRegime = (r: RegimeFilter) =>
+  r === 'all' || (strategyInfo.value?.market === 'auto' && !conflicts(r, direction.value))
+const regime = computed<RegimeFilter>(() =>
+  supportsRegime(wantedRegime.value) ? wantedRegime.value : 'all',
+)
 // 当前策略各开关的取值
 const options = ref<Record<string, boolean>>({})
 
@@ -46,10 +90,7 @@ const exportError = ref('')
 
 const summary = computed(() => result.value?.summary)
 const rules = computed(() => result.value?.rules ?? null)
-const pending = computed(() => result.value?.pending_signal ?? null)
-const pendingType = computed(() =>
-  pending.value ? entryType(result.value?.entry_types, pending.value) : undefined,
-)
+const pendings = computed(() => result.value?.pending_signals ?? [])
 const trades = computed(() => result.value?.trades ?? [])
 const regimes = computed(() => result.value?.regimes ?? [])
 const currentRegime = computed(() => regimes.value[regimes.value.length - 1])
@@ -64,7 +105,21 @@ const regimeTotals = computed(() => {
   }
   return [...totals.values()]
 })
-// 最后一笔是买入说明区间结束时仍持仓
+// 多单、空单各自的平仓笔数和盈利笔数
+const sideStats = computed(() =>
+  (
+    [
+      ['多单', 'sell'],
+      ['空单', 'cover'],
+    ] as const
+  )
+    .map(([label, action]) => {
+      const closed = trades.value.filter((t) => t.action === action)
+      return { label, count: closed.length, wins: closed.filter((t) => t.profit! > 0).length }
+    })
+    .filter((s) => s.count > 0),
+)
+// 最后一笔是开仓说明区间结束时仍持仓
 const openTradeIndex = computed(() => (summary.value?.holding ? trades.value.length - 1 : -1))
 
 const signClass = (v: number | null | undefined) =>
@@ -85,6 +140,20 @@ function selectStrategy(id: string) {
   load()
 }
 
+function selectDirection(d: Direction) {
+  if (d === direction.value) return
+  wantedDirection.value = d
+  router.replace({ query: { ...route.query, direction: d } })
+  load()
+}
+
+function selectRegime(r: RegimeFilter) {
+  if (r === regime.value) return
+  wantedRegime.value = r
+  router.replace({ query: { ...route.query, regime: r } })
+  load()
+}
+
 async function load() {
   if (!strategyId.value) return
   if (startDate.value && endDate.value && startDate.value > endDate.value) {
@@ -97,6 +166,18 @@ async function load() {
   }
   if (!(feePercent.value >= 0 && feePercent.value <= 1)) {
     error.value = '手续费率需在 0% 到 1% 之间'
+    return
+  }
+  if (!(Math.abs(fundingPercent.value) <= 1) || (fundingPercent.value as unknown) === '') {
+    error.value = '资金费率需在 -1% 到 1% 之间，正数空单收钱，负数付钱'
+    return
+  }
+  if (!(shortRatePercent.value >= 0 && shortRatePercent.value <= 100)) {
+    error.value = '借币年利率需在 0% 到 100% 之间，0 为不计利息'
+    return
+  }
+  if (!(stopPercent.value >= 0 && stopPercent.value <= 50)) {
+    error.value = '止损需在 0% 到 50% 之间，0 为不止损'
     return
   }
   controller?.abort()
@@ -116,6 +197,11 @@ async function load() {
           ...query,
           capital: capital.value,
           feeRate: feePercent.value / 100,
+          stopLoss: stopPercent.value / 100,
+          fundingRate: fundingPercent.value / 100,
+          shortRate: shortRatePercent.value / 100,
+          direction: direction.value,
+          regime: regime.value,
           strategyId: strategyId.value,
           options: Object.keys(options.value).filter((k) => options.value[k]),
         },
@@ -181,7 +267,8 @@ onMounted(async () => {
 
 <template>
   <section class="page">
-    <div v-if="strategies.length" class="strategy-tabs" role="tablist" aria-label="切换策略">
+    <!-- 只有一个策略时不用切换 -->
+    <div v-if="strategies.length > 1" class="strategy-tabs" role="tablist" aria-label="切换策略">
       <button
         v-for="st in strategies"
         :key="st.id"
@@ -231,6 +318,96 @@ onMounted(async () => {
           @change="load"
         />
       </div>
+      <div class="field">
+        <label for="funding-rate">做空资金费率 (%/8小时)</label>
+        <input
+          id="funding-rate"
+          v-model.number="fundingPercent"
+          class="input fee"
+          type="number"
+          min="-1"
+          max="1"
+          step="0.01"
+          title="永续空单每 8 小时结算一次：正数空单收钱，负数空单付钱；0.01 即万分之一"
+          :disabled="direction === 'long'"
+          @change="load"
+        />
+      </div>
+      <div class="field">
+        <label for="short-rate">借币年利率 (%)</label>
+        <input
+          id="short-rate"
+          v-model.number="shortRatePercent"
+          class="input fee"
+          type="number"
+          min="0"
+          max="100"
+          step="1"
+          title="用现货杠杆借币做空才有的利息，做永续填 0；按持仓市值每天计算，平仓时扣除；0 为不计"
+          :disabled="direction === 'long'"
+          @change="load"
+        />
+      </div>
+      <div class="field">
+        <label for="stop">止损 (%)，0 为不止损</label>
+        <input
+          id="stop"
+          v-model.number="stopPercent"
+          class="input fee"
+          type="number"
+          min="0"
+          max="50"
+          step="1"
+          title="多单跌、空单涨超过这个幅度时盘中平仓"
+          @change="load"
+        />
+      </div>
+      <div class="field">
+        <span class="field-label">多空筛选</span>
+        <div class="directions" role="group" aria-label="多空筛选">
+          <button
+            v-for="d in DIRECTIONS"
+            :key="d.value"
+            type="button"
+            class="btn"
+            :class="{ active: d.value === direction }"
+            :aria-pressed="d.value === direction"
+            :disabled="!supportsDirection(d.value) || conflicts(regime, d.value)"
+            :title="
+              !supportsDirection(d.value)
+                ? '当前策略不支持'
+                : conflicts(regime, d.value)
+                  ? '牛市阶段只做多，熊市阶段只做空'
+                  : '按所选方向重新回测，收益率和胜率只算这个方向'
+            "
+            @click="selectDirection(d.value)"
+          >
+            {{ d.label }}
+          </button>
+        </div>
+      </div>
+      <div v-if="strategyInfo?.market === 'auto'" class="field">
+        <span class="field-label">市场阶段</span>
+        <div class="directions" role="group" aria-label="市场阶段">
+          <button
+            v-for="[value, label] in REGIMES"
+            :key="value"
+            type="button"
+            class="btn"
+            :class="{ active: value === regime }"
+            :aria-pressed="value === regime"
+            :disabled="!supportsRegime(value)"
+            :title="
+              supportsRegime(value)
+                ? '只在该阶段开仓并重新回测，收益率和胜率只算这些单子；平仓规则不变'
+                : '牛市阶段只做多，熊市阶段只做空'
+            "
+            @click="selectRegime(value)"
+          >
+            {{ label }}
+          </button>
+        </div>
+      </div>
       <div
         v-for="o in strategyInfo?.options ?? []"
         :key="o.key"
@@ -277,8 +454,15 @@ onMounted(async () => {
       </div>
       <ul>
         <li><b>指标</b>：{{ rules.indicators }}</li>
-        <li><b>买入</b>：{{ rules.buy }}</li>
-        <li><b>卖出</b>：{{ rules.sell }}</li>
+        <template v-if="rules.buy && result.direction !== 'short'">
+          <li><b>买入</b>：{{ rules.buy }}</li>
+          <li><b>卖出</b>：{{ rules.sell }}</li>
+        </template>
+        <template v-if="rules.short && result.direction !== 'long'">
+          <li><b>开空</b>：{{ rules.short }}</li>
+          <li><b>平空</b>：{{ rules.cover }}</li>
+        </template>
+        <li v-if="rules.stop_loss"><b>止损</b>：{{ rules.stop_loss }}</li>
         <li>{{ rules.execution }}</li>
       </ul>
       <details v-if="result.notes.length" class="notes">
@@ -290,18 +474,21 @@ onMounted(async () => {
       <p v-if="exportError" class="error-text export-error">{{ exportError }}</p>
     </div>
 
-    <div v-if="pending" class="panel pending" :class="pending.action">
-      <span class="tag" :class="pending.action">
-        {{ pending.action === 'buy' ? '待买入' : '待卖出' }}
-      </span>
+    <div
+      v-for="pending in pendings"
+      :key="pending.action"
+      class="panel pending"
+      :class="pending.action"
+    >
+      <span class="tag" :class="pending.action"> 待{{ ACTION_LABELS[pending.action] }} </span>
       <span>
         {{ toUtcDate(pending.signal_time) }} 收盘出现「{{
           reasonLabel(result!.reason_labels, pending.reason_code)
-        }}」信号，按策略应在下一交易日开盘{{ pending.action === 'buy' ? '买入' : '卖出' }}：
+        }}」信号，按策略应在下一交易日开盘{{ ACTION_LABELS[pending.action] }}：
       </span>
-      <span v-if="pendingType">
-        <span class="entry-type">{{ pendingType.label }}</span>
-        {{ pendingType.why }}
+      <span v-if="entryType(result!.entry_types, pending)">
+        <span class="entry-type">{{ entryType(result!.entry_types, pending)!.label }}</span>
+        {{ entryType(result!.entry_types, pending)!.why }}
       </span>
       <span class="muted">{{ pending.reason }}</span>
     </div>
@@ -320,6 +507,11 @@ onMounted(async () => {
           {{ summary.trade_count ? formatPercent(summary.win_rate).replace('+', '') : '-' }}
         </span>
         <span class="sub">盈利 {{ summary.win_count }} / 平仓 {{ summary.trade_count }} 笔</span>
+        <span v-if="sideStats.length > 1" class="sub">
+          <template v-for="(s, i) in sideStats" :key="s.label"
+            >{{ i ? '，' : '' }}{{ s.label }} {{ s.wins }} / {{ s.count }}</template
+          >
+        </span>
       </div>
       <div class="stat">
         <span class="label">累计手续费</span>
@@ -327,6 +519,14 @@ onMounted(async () => {
         <span class="sub">
           费率 {{ (summary.fee_rate * 100).toFixed(3).replace(/\.?0+$/, '') }}% / 边，占初始资金
           {{ formatPercent(summary.total_fee / summary.initial_capital).replace('+', '') }}
+        </span>
+        <span v-if="summary.total_funding !== 0" class="sub">
+          空单{{ summary.total_funding > 0 ? '收到' : '付出' }}资金费
+          {{ formatPrice(Math.abs(summary.total_funding)) }}
+        </span>
+        <span v-if="summary.total_interest > 0" class="sub">
+          另付借币利息 {{ formatPrice(summary.total_interest) }}（年利率
+          {{ +(summary.short_rate * 100).toFixed(3) }}%）
         </span>
       </div>
       <div class="stat">
@@ -338,7 +538,13 @@ onMounted(async () => {
       </div>
       <div class="stat">
         <span class="label">当前持仓</span>
-        <span class="value">{{ summary.holding ? '持仓中' : '空仓' }}</span>
+        <span class="value">{{
+          !summary.holding
+            ? '空仓'
+            : trades[openTradeIndex]?.action === 'short'
+              ? '持有空单'
+              : '持有多单'
+        }}</span>
         <span v-if="summary.holding" class="sub" :class="signClass(summary.floating_profit)">
           浮动 {{ formatMoney(summary.floating_profit) }} ({{
             formatPercent(summary.floating_profit_rate)
@@ -408,18 +614,25 @@ onMounted(async () => {
             v-for="(t, i) in trades"
             :key="`${t.time}-${t.action}`"
             class="trade-row"
+            :class="{ entry: isEntry(t.action) }"
             title="点击在K线图上定位"
             @click="focusTrade(t.signal_time)"
           >
             <td>{{ toUtcDate(t.signal_time) }}</td>
             <td class="muted">{{ toUtcDate(t.time).slice(5) }}</td>
             <td class="center">
-              <span class="tag" :class="t.action">{{ t.action === 'buy' ? '买入' : '卖出' }}</span>
+              <span class="tag" :class="t.action">{{ ACTION_LABELS[t.action] }}</span>
             </td>
             <td>{{ formatPrice(t.price) }}</td>
             <td>{{ t.quantity.toFixed(6) }}</td>
             <td>{{ formatPrice(t.amount) }}</td>
-            <td class="muted">{{ formatPrice(t.fee) }}</td>
+            <td class="muted">
+              {{ formatPrice(t.fee) }}
+              <div v-if="t.funding" class="interest">
+                {{ t.funding > 0 ? '收' : '付' }}资金费 {{ formatPrice(Math.abs(t.funding)) }}
+              </div>
+              <div v-if="t.interest > 0" class="interest">利息 {{ formatPrice(t.interest) }}</div>
+            </td>
             <td :class="signClass(t.profit)">
               <template v-if="t.profit !== null">{{ formatMoney(t.profit) }}</template>
               <span v-else-if="i === openTradeIndex" class="muted">持仓中</span>
@@ -583,6 +796,22 @@ onMounted(async () => {
 .input.capital {
   width: 140px;
 }
+.field-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.directions {
+  display: flex;
+  gap: 4px;
+}
+.directions .btn {
+  height: 34px;
+}
+.directions .btn.active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
 .input.fee {
   width: 110px;
 }
@@ -603,10 +832,12 @@ onMounted(async () => {
   padding: 10px 16px;
   font-size: 13px;
 }
-.pending.buy {
+.pending.buy,
+.pending.cover {
   border-color: color-mix(in srgb, var(--up) 50%, var(--border));
 }
-.pending.sell {
+.pending.sell,
+.pending.short {
   border-color: color-mix(in srgb, var(--down) 50%, var(--border));
 }
 .strategy {
@@ -650,6 +881,9 @@ onMounted(async () => {
   min-width: 260px;
   color: var(--text-muted);
 }
+.interest {
+  font-size: 12px;
+}
 .reason .why {
   margin-bottom: 2px;
   color: var(--text);
@@ -671,11 +905,13 @@ onMounted(async () => {
   font-size: 12px;
   font-weight: 600;
 }
-.tag.buy {
+.tag.buy,
+.tag.cover {
   color: var(--up);
   background: color-mix(in srgb, var(--up) 14%, transparent);
 }
-.tag.sell {
+.tag.sell,
+.tag.short {
   color: var(--down);
   background: color-mix(in srgb, var(--down) 14%, transparent);
 }

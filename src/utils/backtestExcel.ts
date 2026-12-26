@@ -1,5 +1,5 @@
 import type { Row } from 'write-excel-file/browser'
-import { entryType, reasonLabel } from '@/api/strategy'
+import { ACTION_LABELS, REGIME_FILTER_LABELS, entryType, reasonLabel } from '@/api/strategy'
 import { reportFileName, type BacktestReport } from './backtestReport'
 import { toUtcDate } from './format'
 import { KLINE_COLUMNS, header, num, pct, text, writeXlsx, type SheetDef } from './excel'
@@ -12,8 +12,16 @@ function summarySheet(r: BacktestReport): SheetDef {
     ['区间', `${r.meta.start_date} ~ ${r.meta.end_date} (UTC)`],
     ['策略', `${r.strategy.market_label}策略 · ${r.strategy.name}`],
     ['指标', r.strategy.rules.indicators],
-    ['买入规则', r.strategy.rules.buy],
-    ['卖出规则', r.strategy.rules.sell],
+    ['买入规则', r.strategy.rules.buy || '不做多'],
+    ['卖出规则', r.strategy.rules.sell || '-'],
+    ['开空规则', r.strategy.rules.short || '不做空'],
+    ['平空规则', r.strategy.rules.cover || '-'],
+    ['止损规则', r.strategy.rules.stop_loss || '不止损'],
+    [
+      '交易方向',
+      { both: '多空都做', long: '只做多', short: '只做空' }[r.strategy.params.direction],
+    ],
+    ['市场阶段筛选', REGIME_FILTER_LABELS[r.strategy.params.regime]],
     ['成交说明', r.strategy.rules.execution],
     [
       '策略开关',
@@ -22,11 +30,15 @@ function summarySheet(r: BacktestReport): SheetDef {
         .join('，') || '无',
     ],
     ['手续费率（单边）', num(s.fee_rate, '0.000%')],
+    ['做空资金费率（每 8 小时）', num(s.funding_rate, '0.0000%')],
+    ['借币年利率', pct(s.short_rate)],
     [],
     ['初始资金', num(s.initial_capital)],
     ['已平仓资金', num(s.final_capital)],
     ['已实现收益（扣费后）', num(s.total_profit)],
     ['累计手续费', num(s.total_fee)],
+    ['累计资金费（正数为收到）', num(s.total_funding)],
+    ['累计借币利息', num(s.total_interest)],
     ['总收益率（已平仓）', pct(s.total_return_rate)],
     ['期末权益（含持仓）', num(s.equity)],
     ['总收益率（含持仓）', pct(s.equity_return_rate)],
@@ -45,12 +57,12 @@ function summarySheet(r: BacktestReport): SheetDef {
     ['浮动盈亏', num(s.floating_profit)],
     [
       '最新待执行信号',
-      r.pending_signal
-        ? `${toUtcDate(r.pending_signal.signal_time)} 收盘${r.pending_signal.action === 'buy' ? '买入' : '卖出'}信号：${r.pending_signal.reason}`
-        : '无',
+      r.pending_signals
+        .map((p) => `${toUtcDate(p.signal_time)} 收盘${ACTION_LABELS[p.action]}信号：${p.reason}`)
+        .join('；') || '无',
     ],
     [],
-    header(['卖出原因', '笔数', '盈利笔数', '合计收益']),
+    header(['平仓原因', '笔数', '盈利笔数', '合计收益']),
     ...s.exit_reason_stats.map<Row>((x) => [
       x.label,
       num(x.count, '0'),
@@ -76,26 +88,29 @@ function roundTripSheet(r: BacktestReport): SheetDef {
     header([
       '序号',
       '状态',
-      '买入类型',
-      '买入信号日',
-      '买入成交日',
-      '买入价',
-      '卖出信号日',
-      '卖出成交日',
-      '卖出价',
-      '卖出原因',
+      '方向',
+      '开仓类型',
+      '开仓信号日',
+      '开仓成交日',
+      '开仓价',
+      '平仓信号日',
+      '平仓成交日',
+      '平仓价',
+      '平仓原因',
       '持仓天数',
-      '买入金额',
+      '投入金额',
       '手续费',
+      '资金费',
+      '借币利息',
       '净收益',
       '净收益率',
       '期间最大浮盈',
       '期间最大浮亏',
-      ...indicators.map((c) => `买入信号日${c.label}`),
-      ...indicators.map((c) => `卖出信号日${c.label}`),
-      '买入说明',
-      '买入原因',
-      '卖出原因说明',
+      ...indicators.map((c) => `开仓信号日${c.label}`),
+      ...indicators.map((c) => `平仓信号日${c.label}`),
+      '开仓说明',
+      '开仓原因',
+      '平仓原因说明',
     ]),
   ]
   for (const t of r.round_trips) {
@@ -104,6 +119,7 @@ function roundTripSheet(r: BacktestReport): SheetDef {
     rows.push([
       num(t.no, '0'),
       t.status === 'closed' ? '已平仓' : '持仓中',
+      t.side === 'short' ? '空单' : '多单',
       text(r.strategy.entry_types[t.entry.reason_code]?.label),
       t.entry.signal_date,
       t.entry.date,
@@ -115,6 +131,8 @@ function roundTripSheet(r: BacktestReport): SheetDef {
       num(t.holding_days, '0'),
       num(t.cost),
       num(t.fee, '#,##0.0000'),
+      num(t.funding, '#,##0.0000'),
+      num(t.interest, '#,##0.0000'),
       num(t.profit),
       pct(t.profit_rate),
       pct(t.max_favorable_rate),
@@ -140,11 +158,13 @@ function operationSheet(r: BacktestReport): SheetDef {
       '成交日',
       '信号日',
       '操作',
-      '买入类型',
+      '开仓类型',
       '价格',
       '数量',
       '金额',
       '手续费',
+      '资金费',
+      '借币利息',
       '净收益',
       '净收益率',
       '原因代码',
@@ -153,12 +173,14 @@ function operationSheet(r: BacktestReport): SheetDef {
     ...r.operations.map<Row>((o) => [
       toUtcDate(o.time),
       toUtcDate(o.signal_time),
-      o.action === 'buy' ? '买入' : '卖出',
+      ACTION_LABELS[o.action],
       text(entryType(r.strategy.entry_types, o)?.label),
       num(o.price),
       num(o.quantity, '0.000000'),
       num(o.amount),
       num(o.fee, '#,##0.0000'),
+      num(o.funding, '#,##0.0000'),
+      num(o.interest, '#,##0.0000'),
       num(o.profit),
       pct(o.profit_rate),
       o.reason_code,
@@ -169,7 +191,7 @@ function operationSheet(r: BacktestReport): SheetDef {
     sheet: '操作记录',
     data: rows,
     stickyRowsCount: 1,
-    columns: [12, 12, 8, 10, 12, 12, 12, 10, 12, 10, 18, 60].map((width) => ({ width })),
+    columns: [12, 12, 8, 10, 12, 12, 12, 10, 10, 10, 12, 10, 18, 60].map((width) => ({ width })),
   }
 }
 
@@ -200,8 +222,8 @@ function dailySheet(r: BacktestReport): SheetDef {
     ...r.daily.map<Row>((d) => [
       ...KLINE_COLUMNS.map((c) => c.cell(d)),
       text(d.regime ? regimeLabels.get(d.regime) : null),
-      d.position === 'long' ? '持仓' : '空仓',
-      d.action === 'buy' ? '买入' : d.action === 'sell' ? '卖出' : '',
+      { long: '多单', short: '空单', flat: '空仓' }[d.position],
+      d.actions.map((a) => ACTION_LABELS[a]).join('、'),
       num(d.equity),
       pct(d.drawdown),
     ]),

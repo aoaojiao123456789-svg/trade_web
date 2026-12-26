@@ -17,7 +17,32 @@ export interface IndicatorLabel {
   label: string
 }
 
-/** 买入类型：这笔为什么买、打算怎么卖，如「超跌单」 */
+/** 交易方向：both 多空都做，long 只做多，short 只做空 */
+export type Direction = 'both' | 'long' | 'short'
+
+/** 阶段筛选：只在该市场阶段开仓，all 为不限 */
+export type RegimeFilter = 'all' | 'bull' | 'range' | 'bear'
+
+export const REGIME_FILTER_LABELS: Record<RegimeFilter, string> = {
+  all: '全部阶段',
+  bull: '只看牛市',
+  range: '只看震荡市',
+  bear: '只看熊市',
+}
+
+/** buy 开多，sell 平多，short 开空，cover 平空 */
+export type TradeAction = 'buy' | 'sell' | 'short' | 'cover'
+
+export const ACTION_LABELS: Record<TradeAction, string> = {
+  buy: '买入',
+  sell: '卖出',
+  short: '开空',
+  cover: '平空',
+}
+
+export const isEntry = (action: TradeAction) => action === 'buy' || action === 'short'
+
+/** 开仓类型：这笔为什么开、打算怎么平，如「超跌单」 */
 export interface EntryType {
   label: string
   why: string
@@ -36,17 +61,24 @@ export interface StrategyInfo {
   notes: string[]
   options: StrategyOption[]
   reason_labels: Record<ReasonCode, string>
-  /** 买入原因代码 → 买入类型 */
+  /** 开仓原因代码 → 开仓类型 */
   entry_types: Record<ReasonCode, EntryType>
   /** 信号快照中的指标字段 */
   indicators: IndicatorLabel[]
   warmup_bars: number
+  /** 支持的方向 */
+  directions: Direction[]
 }
 
 export interface StrategyRules {
   indicators: string
   buy: string
   sell: string
+  /** 开空、平空规则，不支持做空时为空；buy/sell 在只做空的策略中为空 */
+  short: string
+  cover: string
+  /** 止损规则，不止损时为空 */
+  stop_loss: string
   execution: string
 }
 
@@ -54,25 +86,29 @@ export interface StrategyRules {
 export type StrategyIndicators = Record<string, number>
 
 export interface BacktestTrade {
-  action: 'buy' | 'sell'
+  action: TradeAction
   /** 成交日（开盘时间，毫秒） */
   time: number
   /** 信号日：市价单为成交前一天收盘，止损单为成交当天 */
   signal_time: number
   /** 成交价：市价单为成交日开盘价，止损单为止损价（跳空时为开盘价） */
   price: number
-  /** 买入为扣费后到手数量 */
+  /** 开仓为扣费后的数量 */
   quantity: number
-  /** 资金变动：买入为花费资金（含手续费），卖出为扣费后到手资金 */
+  /** 资金变动：开仓为投入资金（含手续费，空单为保证金），平仓为扣费后到手资金 */
   amount: number
   /** 本次手续费 */
   fee: number
+  /** 空单平仓时扣除的借币利息，其余为 0 */
+  interest: number
+  /** 空单平仓时结算的资金费，正数为收到、负数为付出，其余为 0 */
+  funding: number
   reason_code: ReasonCode
   reason: string
   indicators: StrategyIndicators
-  /** 本笔净收益（已扣双边手续费），仅卖出有值 */
+  /** 本笔净收益（已计双边手续费、资金费和借币利息），仅平仓有值 */
   profit: number | null
-  /** 本笔净收益率，仅卖出有值 */
+  /** 本笔净收益率，仅平仓有值 */
   profit_rate: number | null
 }
 
@@ -82,6 +118,14 @@ export interface BacktestSummary {
   fee_rate: number
   /** 累计手续费 */
   total_fee: number
+  /** 借币年利率 */
+  short_rate: number
+  /** 累计借币利息，含未平仓部分 */
+  total_interest: number
+  /** 做空资金费率（每 8 小时） */
+  funding_rate: number
+  /** 累计收到的资金费，负数为付出，含未平仓部分 */
+  total_funding: number
   /** 已平仓后的资金（不含未平仓浮动盈亏） */
   final_capital: number
   total_profit: number
@@ -99,7 +143,7 @@ export interface BacktestSummary {
 
 /** 区间最后一天收盘产生、将在下一天开盘执行的信号 */
 export interface PendingSignal {
-  action: 'buy' | 'sell'
+  action: TradeAction
   reason_code: ReasonCode
   reason: string
   signal_time: number
@@ -129,7 +173,7 @@ export interface BacktestResult {
   /** 本次回测各开关的取值 */
   options: Record<string, boolean>
   reason_labels: Record<ReasonCode, string>
-  /** 买入原因代码 → 买入类型 */
+  /** 开仓原因代码 → 开仓类型 */
   entry_types: Record<ReasonCode, EntryType>
   indicator_labels: IndicatorLabel[]
   symbol: string
@@ -137,7 +181,13 @@ export interface BacktestResult {
   end_time: number
   trades: BacktestTrade[]
   summary: BacktestSummary
-  pending_signal: PendingSignal | null
+  /** 待执行信号；反手时为先平仓、后开仓两个 */
+  pending_signals: PendingSignal[]
+  direction: Direction
+  /** 本次回测只在该市场阶段开仓，all 为不限 */
+  regime: RegimeFilter
+  /** 止损比例，0 表示不止损 */
+  stop_loss: number
   /** 区间内的市场阶段，按时间升序 */
   regimes: RegimeSegment[]
 }
@@ -148,6 +198,16 @@ export interface BacktestQuery extends DailyKlineQuery {
   capital?: number
   /** 单边手续费率，默认 0.001 */
   feeRate?: number
+  /** 交易方向，默认 both */
+  direction?: Direction
+  /** 只在该市场阶段开仓，默认不限 */
+  regime?: RegimeFilter
+  /** 止损比例，0 为不止损，默认由后端决定 */
+  stopLoss?: number
+  /** 做空资金费率（每 8 小时），正数空单收钱、负数付钱，默认由后端决定 */
+  fundingRate?: number
+  /** 借币年利率，0 为不计利息，默认由后端决定 */
+  shortRate?: number
   /** 开启的策略开关 */
   options?: string[]
 }
@@ -160,6 +220,11 @@ export function fetchBacktest(query: BacktestQuery, signal?: AbortSignal) {
   const extra: Record<string, string> = { strategy: query.strategyId }
   if (query.capital !== undefined) extra.capital = String(query.capital)
   if (query.feeRate !== undefined) extra.fee_rate = String(query.feeRate)
+  if (query.direction) extra.direction = query.direction
+  if (query.regime) extra.regime = query.regime
+  if (query.stopLoss !== undefined) extra.stop_loss = String(query.stopLoss)
+  if (query.fundingRate !== undefined) extra.funding_rate = String(query.fundingRate)
+  if (query.shortRate !== undefined) extra.short_rate = String(query.shortRate)
   if (query.options?.length) extra.options = query.options.join(',')
   return request<BacktestResult>('/v1/strategy/backtest', query, signal, extra)
 }
@@ -175,19 +240,19 @@ const REGIME_TAGS: Partial<Record<RegimeSegment['regime'], string>> = {
   range: '震',
 }
 
-/** K线图上买入标记下方的阶段文字，取信号日（决定买入的那天）所处的市场阶段，如「【震】」；数据不足时为空 */
+/** K线图上开仓标记旁的阶段文字，取信号日（决定开仓的那天）所处的市场阶段，如「【震】」；数据不足时为空 */
 export function buyRegimeTag(trade: BacktestTrade, regimes: RegimeSegment[]) {
   const regime = regimeAt(regimes, trade.signal_time)
   const tag = regime && REGIME_TAGS[regime.regime]
   return tag ? `【${tag}】` : ''
 }
 
-/** 买入操作或待买入信号的买入类型；卖出、未知代码返回 undefined */
+/** 开仓操作或待开仓信号的类型；平仓、未知代码返回 undefined */
 export function entryType(
   types: Record<ReasonCode, EntryType> | undefined,
   signal: Pick<BacktestTrade, 'action' | 'reason_code'>,
 ) {
-  return signal.action === 'buy' ? types?.[signal.reason_code] : undefined
+  return isEntry(signal.action) ? types?.[signal.reason_code] : undefined
 }
 
 /** 原因代码的中文标签，未知代码原样返回 */
