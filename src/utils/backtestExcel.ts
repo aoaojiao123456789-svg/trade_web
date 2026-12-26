@@ -1,5 +1,5 @@
 import type { Row } from 'write-excel-file/browser'
-import { reasonLabel } from '@/api/strategy'
+import { entryType, reasonLabel } from '@/api/strategy'
 import { reportFileName, type BacktestReport } from './backtestReport'
 import { toUtcDate } from './format'
 import { KLINE_COLUMNS, header, num, pct, text, writeXlsx, type SheetDef } from './excel'
@@ -76,6 +76,7 @@ function roundTripSheet(r: BacktestReport): SheetDef {
     header([
       '序号',
       '状态',
+      '买入类型',
       '买入信号日',
       '买入成交日',
       '买入价',
@@ -92,6 +93,7 @@ function roundTripSheet(r: BacktestReport): SheetDef {
       '期间最大浮亏',
       ...indicators.map((c) => `买入信号日${c.label}`),
       ...indicators.map((c) => `卖出信号日${c.label}`),
+      '买入说明',
       '买入原因',
       '卖出原因说明',
     ]),
@@ -102,6 +104,7 @@ function roundTripSheet(r: BacktestReport): SheetDef {
     rows.push([
       num(t.no, '0'),
       t.status === 'closed' ? '已平仓' : '持仓中',
+      text(r.strategy.entry_types[t.entry.reason_code]?.label),
       t.entry.signal_date,
       t.entry.date,
       num(t.entry.price),
@@ -118,6 +121,7 @@ function roundTripSheet(r: BacktestReport): SheetDef {
       pct(t.max_adverse_rate),
       ...ind(t.entry),
       ...ind(t.exit),
+      text(r.strategy.entry_types[t.entry.reason_code]?.why),
       t.entry.reason,
       text(t.exit?.reason),
     ])
@@ -126,7 +130,7 @@ function roundTripSheet(r: BacktestReport): SheetDef {
     sheet: '交易明细',
     data: rows,
     stickyRowsCount: 1,
-    columns: rows[0]!.map((_, i) => ({ width: i >= rows[0]!.length - 2 ? 50 : 12 })),
+    columns: rows[0]!.map((_, i) => ({ width: i >= rows[0]!.length - 3 ? 50 : 12 })),
   }
 }
 
@@ -136,6 +140,7 @@ function operationSheet(r: BacktestReport): SheetDef {
       '成交日',
       '信号日',
       '操作',
+      '买入类型',
       '价格',
       '数量',
       '金额',
@@ -149,6 +154,7 @@ function operationSheet(r: BacktestReport): SheetDef {
       toUtcDate(o.time),
       toUtcDate(o.signal_time),
       o.action === 'buy' ? '买入' : '卖出',
+      text(entryType(r.strategy.entry_types, o)?.label),
       num(o.price),
       num(o.quantity, '0.000000'),
       num(o.amount),
@@ -163,7 +169,7 @@ function operationSheet(r: BacktestReport): SheetDef {
     sheet: '操作记录',
     data: rows,
     stickyRowsCount: 1,
-    columns: [12, 12, 8, 12, 12, 12, 10, 12, 10, 18, 60].map((width) => ({ width })),
+    columns: [12, 12, 8, 10, 12, 12, 12, 10, 12, 10, 18, 60].map((width) => ({ width })),
   }
 }
 

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import RangeToolbar from '@/components/RangeToolbar.vue'
 import KlineChart from '@/components/KlineChart.vue'
 import {
+  entryType,
   fetchBacktest,
   fetchStrategies,
   reasonLabel,
@@ -46,6 +47,9 @@ const exportError = ref('')
 const summary = computed(() => result.value?.summary)
 const rules = computed(() => result.value?.rules ?? null)
 const pending = computed(() => result.value?.pending_signal ?? null)
+const pendingType = computed(() =>
+  pending.value ? entryType(result.value?.entry_types, pending.value) : undefined,
+)
 const trades = computed(() => result.value?.trades ?? [])
 const regimes = computed(() => result.value?.regimes ?? [])
 const currentRegime = computed(() => regimes.value[regimes.value.length - 1])
@@ -295,6 +299,10 @@ onMounted(async () => {
           reasonLabel(result!.reason_labels, pending.reason_code)
         }}」信号，按策略应在下一交易日开盘{{ pending.action === 'buy' ? '买入' : '卖出' }}：
       </span>
+      <span v-if="pendingType">
+        <span class="entry-type">{{ pendingType.label }}</span>
+        {{ pendingType.why }}
+      </span>
       <span class="muted">{{ pending.reason }}</span>
     </div>
 
@@ -340,7 +348,13 @@ onMounted(async () => {
     </div>
 
     <div v-if="klines.length" ref="chartPanel" class="panel chart-panel">
-      <KlineChart ref="chart" :klines="klines" :trades="trades" :regimes="regimes" />
+      <KlineChart
+        ref="chart"
+        :klines="klines"
+        :trades="trades"
+        :regimes="regimes"
+        :entry-types="result?.entry_types"
+      />
     </div>
 
     <div v-if="currentRegime" class="panel regimes">
@@ -414,7 +428,13 @@ onMounted(async () => {
             <td :class="signClass(t.profit_rate)">
               {{ t.profit_rate !== null ? formatPercent(t.profit_rate) : '' }}
             </td>
-            <td class="reason">{{ t.reason }}</td>
+            <td class="reason">
+              <div v-if="entryType(result?.entry_types, t)" class="why">
+                <span class="entry-type">{{ entryType(result?.entry_types, t)!.label }}</span>
+                {{ entryType(result?.entry_types, t)!.why }}
+              </div>
+              {{ t.reason }}
+            </td>
           </tr>
           <tr v-if="!loading && !error && trades.length === 0">
             <td colspan="10" class="empty">该时间段内没有触发买卖信号</td>
@@ -629,6 +649,20 @@ onMounted(async () => {
   white-space: normal;
   min-width: 260px;
   color: var(--text-muted);
+}
+.reason .why {
+  margin-bottom: 2px;
+  color: var(--text);
+}
+.entry-type {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .tag {
   display: inline-block;

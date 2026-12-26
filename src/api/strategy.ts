@@ -17,6 +17,12 @@ export interface IndicatorLabel {
   label: string
 }
 
+/** 买入类型：这笔为什么买、打算怎么卖，如「超跌单」 */
+export interface EntryType {
+  label: string
+  why: string
+}
+
 /** 策略元信息（GET /v1/strategies） */
 export interface StrategyInfo {
   id: string
@@ -30,6 +36,8 @@ export interface StrategyInfo {
   notes: string[]
   options: StrategyOption[]
   reason_labels: Record<ReasonCode, string>
+  /** 买入原因代码 → 买入类型 */
+  entry_types: Record<ReasonCode, EntryType>
   /** 信号快照中的指标字段 */
   indicators: IndicatorLabel[]
   warmup_bars: number
@@ -121,6 +129,8 @@ export interface BacktestResult {
   /** 本次回测各开关的取值 */
   options: Record<string, boolean>
   reason_labels: Record<ReasonCode, string>
+  /** 买入原因代码 → 买入类型 */
+  entry_types: Record<ReasonCode, EntryType>
   indicator_labels: IndicatorLabel[]
   symbol: string
   start_time: number
@@ -170,6 +180,14 @@ export function buyRegimeTag(trade: BacktestTrade, regimes: RegimeSegment[]) {
   const regime = regimeAt(regimes, trade.signal_time)
   const tag = regime && REGIME_TAGS[regime.regime]
   return tag ? `【${tag}】` : ''
+}
+
+/** 买入操作或待买入信号的买入类型；卖出、未知代码返回 undefined */
+export function entryType(
+  types: Record<ReasonCode, EntryType> | undefined,
+  signal: Pick<BacktestTrade, 'action' | 'reason_code'>,
+) {
+  return signal.action === 'buy' ? types?.[signal.reason_code] : undefined
 }
 
 /** 原因代码的中文标签，未知代码原样返回 */

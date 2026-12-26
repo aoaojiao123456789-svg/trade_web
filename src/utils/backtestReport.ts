@@ -5,6 +5,7 @@ import {
   type BacktestResult,
   type IndicatorLabel,
   type BacktestTrade,
+  type EntryType,
   type PendingSignal,
   type ReasonCode,
   type RegimeSegment,
@@ -96,6 +97,8 @@ export interface BacktestReport {
     notes: string[]
     /** 买卖原因代码 → 中文 */
     reason_labels: Record<ReasonCode, string>
+    /** 买入原因代码 → 买入类型（为什么买、打算怎么卖） */
+    entry_types: Record<ReasonCode, EntryType>
     /** strategy_indicators 中的字段说明 */
     indicator_labels: IndicatorLabel[]
   }
@@ -306,6 +309,7 @@ export function buildBacktestReport(
       params: { fee_rate: result.summary.fee_rate, options: result.options },
       notes: result.notes,
       reason_labels: result.reason_labels,
+      entry_types: result.entry_types ?? {},
       indicator_labels: result.indicator_labels,
     },
     summary: buildSummary(result, roundTrips, daily, klines),
@@ -334,6 +338,8 @@ export function buildBacktestReport(
       reason_code: Object.entries(result.reason_labels)
         .map(([k, v]) => `${k}=${v}`)
         .join('; '),
+      'strategy.entry_types':
+        '买入原因代码对应的买入类型：label 为类型名，why 说明为什么买、打算怎么卖',
     },
   }
 }

@@ -57,6 +57,7 @@ const result: BacktestResult = {
   rules: { indicators: 'i', buy: 'b', sell: 's', execution: '次日开盘价成交' },
   options: { protective_stops: false },
   reason_labels: { bull_momentum: '顺势追涨', bull_upper_tp: '牛市上轨止盈' },
+  entry_types: { bull_momentum: { label: '追涨单', why: '顺势追涨' } },
   indicator_labels: [
     { key: 'close', label: '收盘' },
     { key: 'ma60', label: 'MA60' },

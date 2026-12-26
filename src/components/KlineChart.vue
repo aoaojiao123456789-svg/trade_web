@@ -18,7 +18,14 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts'
 import type { KlineWithIndicators } from '@/api/kline'
-import { buyRegimeTag, type BacktestTrade, type RegimeSegment } from '@/api/strategy'
+import {
+  buyRegimeTag,
+  entryType,
+  type BacktestTrade,
+  type EntryType,
+  type ReasonCode,
+  type RegimeSegment,
+} from '@/api/strategy'
 import {
   formatCompact,
   formatIndicator,
@@ -44,6 +51,8 @@ const props = defineProps<{
   trades?: BacktestTrade[]
   /** 市场阶段，传入后在买入标记上标注买入时所处的阶段 */
   regimes?: RegimeSegment[]
+  /** 买入类型，传入后在买入标记和图例上标注，如「超跌单」 */
+  entryTypes?: Record<ReasonCode, EntryType>
 }>()
 
 const UP_COLOR = '#16c784'
@@ -191,7 +200,7 @@ function buildSub() {
 }
 
 // 标记在决定当天（信号日）的K线上，市价单在这根K线收盘时决定、以收盘价附近的次日开盘价成交
-// 买入：K线下方绿色向上箭头，再往下一行是买入时的市场阶段；卖出：K线上方红色向下箭头，附带本笔收益率
+// 买入：K线下方绿色向上箭头，附带买入类型，再往下一行是买入时的市场阶段；卖出：K线上方红色向下箭头，附带本笔收益率
 function renderMarkers() {
   const list = [...(props.trades ?? [])]
     .sort((a, b) => a.signal_time - b.signal_time)
@@ -206,12 +215,13 @@ function renderMarkers() {
           text: t.profit_rate === null ? '卖' : `卖 ${formatPercent(t.profit_rate)}`,
         }
       }
+      const type = entryType(props.entryTypes, t)
       const buy: SeriesMarker<Time> = {
         time,
         position: 'belowBar',
         shape: 'arrowUp',
         color: UP_COLOR,
-        text: '买',
+        text: type ? `买 ${type.label}` : '买',
       }
       const tag = buyRegimeTag(t, props.regimes ?? [])
       // 标记文字不支持换行：同一天的标记会依次向下叠放，size 为 0 时只画文字
@@ -315,7 +325,7 @@ function focusTime(time: number) {
 defineExpose({ focusTime })
 
 watch(() => props.klines, render)
-watch([() => props.trades, () => props.regimes], renderMarkers)
+watch([() => props.trades, () => props.regimes, () => props.entryTypes], renderMarkers)
 watch(mainIndicator, buildMain)
 watch(subIndicator, buildSub)
 </script>
@@ -384,6 +394,10 @@ watch(subIndicator, buildSub)
           >
           <span v-if="t.profit_rate !== null" :class="t.profit_rate >= 0 ? 'up' : 'down'">
             {{ formatPercent(t.profit_rate) }}
+          </span>
+          <span v-if="entryType(entryTypes, t)" class="reason">
+            <b>{{ entryType(entryTypes, t)!.label }}</b
+            >：{{ entryType(entryTypes, t)!.why }}
           </span>
           <span class="reason">{{ t.reason }}</span>
         </div>
