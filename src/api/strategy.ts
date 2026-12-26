@@ -112,6 +112,30 @@ export interface BacktestTrade {
   profit_rate: number | null
 }
 
+/** 多单账或空单账 */
+export type Side = 'long' | 'short'
+
+/** 一本账的方向；多空共用一笔资金时为 both */
+export type BookSide = Side | 'both'
+
+export const SIDE_LABELS: Record<BookSide, string> = {
+  long: '多单',
+  short: '空单',
+  both: '共用资金',
+}
+
+/** 资金方式：多空各自独立，或共用一笔钱轮流用 */
+export type CapitalMode = 'separate' | 'shared'
+
+export const sideOf = (action: TradeAction): Side =>
+  action === 'buy' || action === 'sell' ? 'long' : 'short'
+
+/** 一本账：各自独立时只做一个方向，共用资金时多空都在这本账里 */
+export interface BacktestBook {
+  side: BookSide
+  summary: BacktestSummary
+}
+
 export interface BacktestSummary {
   initial_capital: number
   /** 单边手续费率 */
@@ -179,9 +203,14 @@ export interface BacktestResult {
   symbol: string
   start_time: number
   end_time: number
+  /** 多空两本账合在一起，按成交时间排列 */
   trades: BacktestTrade[]
+  /** 各本账合计 */
   summary: BacktestSummary
-  /** 待执行信号；反手时为先平仓、后开仓两个 */
+  /** 多单、空单各自的汇总，互相独立；只含本次回测的方向；共用资金时只有一本 */
+  books: BacktestBook[]
+  capital_mode: CapitalMode
+  /** 待执行信号；多单、空单可能各有一个 */
   pending_signals: PendingSignal[]
   direction: Direction
   /** 本次回测只在该市场阶段开仓，all 为不限 */
@@ -194,7 +223,13 @@ export interface BacktestResult {
 
 export interface BacktestQuery extends DailyKlineQuery {
   strategyId: string
-  /** 初始资金，默认 10000 */
+  /** 多单的初始资金，默认 10000 */
+  longCapital?: number
+  /** 空单的初始资金，与多单互相独立，默认 10000 */
+  shortCapital?: number
+  /** 资金方式，默认 separate */
+  capitalMode?: CapitalMode
+  /** 共用资金时的初始资金，默认 20000 */
   capital?: number
   /** 单边手续费率，默认 0.001 */
   feeRate?: number
@@ -218,6 +253,9 @@ export async function fetchStrategies(signal?: AbortSignal) {
 
 export function fetchBacktest(query: BacktestQuery, signal?: AbortSignal) {
   const extra: Record<string, string> = { strategy: query.strategyId }
+  if (query.longCapital !== undefined) extra.long_capital = String(query.longCapital)
+  if (query.shortCapital !== undefined) extra.short_capital = String(query.shortCapital)
+  if (query.capitalMode) extra.capital_mode = query.capitalMode
   if (query.capital !== undefined) extra.capital = String(query.capital)
   if (query.feeRate !== undefined) extra.fee_rate = String(query.feeRate)
   if (query.direction) extra.direction = query.direction

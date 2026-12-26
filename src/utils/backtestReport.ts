@@ -12,7 +12,12 @@ import {
   type RegimeSegment,
   type StrategyIndicators,
   type StrategyRules,
+  sideOf,
+  type BacktestSummary,
   type Direction,
+  type BookSide,
+  type CapitalMode,
+  type Side,
   type RegimeFilter,
   REGIME_FILTER_LABELS,
   type TradeAction,
@@ -77,13 +82,34 @@ export interface DailyRow extends KlineRow {
   /** 当天的市场阶段 */
   regime: RegimeSegment['regime'] | null
   /** 当天收盘后的仓位 */
-  position: 'long' | 'short' | 'flat'
-  /** 当天成交的操作，按顺序；反手时有两个 */
+  position: 'long' | 'short' | 'both' | 'flat'
+  /** 当天成交的操作，按顺序；多空可能都有 */
   actions: TradeAction[]
-  /** 当天收盘后的账户权益 */
-  equity: number
-  /** 权益相对历史最高点的回撤 */
-  drawdown: number
+  /** 多单账(long)、空单账(short)或共用资金(both)当天收盘后的权益，以及相对各自历史最高点的回撤；没做的方向没有该项 */
+  books: Partial<Record<BookSide, { equity: number; drawdown: number }>>
+}
+
+/** 一本账（多单或空单）的完整汇总 */
+export interface ReportSummary extends BacktestSummary {
+  avg_profit_rate: number | null
+  avg_win_rate: number | null
+  avg_loss_rate: number | null
+  /** 盈亏比 = 盈利总额 / 亏损总额绝对值 */
+  profit_factor: number | null
+  max_consecutive_losses: number
+  avg_holding_days: number | null
+  /** 区间首日收盘买入持有到最后一天的收益率，用于对比 */
+  buy_and_hold_return_rate: number | null
+  /** 这本账权益曲线的最大回撤 */
+  max_drawdown: number
+  /** 按平仓原因统计 */
+  exit_reason_stats: {
+    reason_code: ReasonCode
+    label: string
+    count: number
+    wins: number
+    total_profit: number
+  }[]
 }
 
 export interface BacktestReport {
@@ -92,7 +118,6 @@ export interface BacktestReport {
     symbol: string
     start_date: string
     end_date: string
-    initial_capital: number
     notes: string[]
   }
   strategy: {
@@ -106,6 +131,7 @@ export interface BacktestReport {
       fee_rate: number
       stop_loss: number
       direction: Direction
+      capital_mode: CapitalMode
       regime: RegimeFilter
       options: Record<string, boolean>
     }
@@ -118,27 +144,8 @@ export interface BacktestReport {
     /** strategy_indicators 中的字段说明 */
     indicator_labels: IndicatorLabel[]
   }
-  summary: BacktestResult['summary'] & {
-    avg_profit_rate: number | null
-    avg_win_rate: number | null
-    avg_loss_rate: number | null
-    /** 盈亏比 = 盈利总额 / 亏损总额绝对值 */
-    profit_factor: number | null
-    max_consecutive_losses: number
-    avg_holding_days: number | null
-    /** 区间首日收盘买入持有到最后一天的收益率，用于对比 */
-    buy_and_hold_return_rate: number | null
-    /** 策略权益曲线的最大回撤 */
-    max_drawdown: number
-    /** 按平仓原因统计 */
-    exit_reason_stats: {
-      reason_code: ReasonCode
-      label: string
-      count: number
-      wins: number
-      total_profit: number
-    }[]
-  }
+  /** 多单、空单各算各的汇总，不合计 */
+  books: { side: BookSide; summary: ReportSummary }[]
   round_trips: RoundTrip[]
   operations: BacktestTrade[]
   /** 区间最后一天收盘产生、尚未成交的信号 */
@@ -188,7 +195,8 @@ function buildRoundTrips(result: BacktestResult, klines: KlineWithIndicators[]) 
   for (let i = 0; i < ops.length; i++) {
     const buy = ops[i]!
     if (!isEntry(buy.action)) continue
-    const next = ops[i + 1]
+    // 多空两本账的操作交错排列，平仓是同一本账里的下一个操作
+    const next = ops.slice(i + 1).find((t) => sideOf(t.action) === sideOf(buy.action))
     const sell = next && !isEntry(next.action) ? next : null
     const short = buy.action === 'short'
     const endTime = sell?.time ?? last?.start_time ?? buy.time
@@ -234,57 +242,74 @@ function buildRoundTrips(result: BacktestResult, klines: KlineWithIndicators[]) 
       min_low: minLow,
       max_adverse_rate: adverse === null ? null : moveRate(adverse),
     })
-    if (sell) i++
   }
   return trips
 }
 
 function buildDaily(result: BacktestResult, klines: KlineWithIndicators[]) {
   const { fee_rate: feeRate, short_rate: shortRate, funding_rate: fundingRate } = result.summary
-  // 反手、当天止损时同一天有多个操作
+  // 多空都有操作、当天止损时同一天有多个操作
   const opsByTime = new Map<number, BacktestTrade[]>()
   for (const t of result.trades) {
     opsByTime.set(t.time, [...(opsByTime.get(t.time) ?? []), t])
   }
-  let cash = result.summary.initial_capital
-  let position: BacktestTrade | undefined
-  let holding = 0 // 当前空单累计的 资金费 - 利息
-  let peak = cash
+  // 每本账各自的资金和持仓；holding 为当前空单累计的 资金费 - 利息
+  const books = new Map(
+    result.books.map((b) => [
+      b.side,
+      {
+        cash: b.summary.initial_capital,
+        position: undefined as BacktestTrade | undefined,
+        holding: 0,
+        peak: b.summary.initial_capital,
+      },
+    ]),
+  )
   const rows = toKlineRows(klines)
   return klines.map<DailyRow>((k, i) => {
     const ops = opsByTime.get(k.start_time) ?? []
     for (const op of ops) {
-      position = isEntry(op.action) ? op : undefined
-      cash = op.amount
-      holding = 0
+      const book = books.get('both') ?? books.get(sideOf(op.action))
+      if (!book) continue
+      book.position = isEntry(op.action) ? op : undefined
+      book.cash = op.amount
+      book.holding = 0
     }
-    if (position) {
-      holding +=
-        dailyFunding(position, k.close_price, fundingRate) -
-        dailyInterest(position, k.close_price, shortRate)
+    const equities: DailyRow['books'] = {}
+    const held: Side[] = []
+    for (const [side, book] of books) {
+      const { position } = book
+      let equity = book.cash
+      if (position) {
+        held.push(sideOf(position.action))
+        book.holding +=
+          dailyFunding(position, k.close_price, fundingRate) -
+          dailyInterest(position, k.close_price, shortRate)
+        // 持仓时按当天收盘价平仓（扣平仓手续费）计算权益
+        equity = closeValue(position, k.close_price, feeRate, book.holding)
+      }
+      book.peak = Math.max(book.peak, equity)
+      equities[side] = { equity: round(equity, 2)!, drawdown: round(equity / book.peak - 1)! }
     }
-    // 持仓时按当天收盘价平仓（扣平仓手续费）计算权益
-    const equity = position ? closeValue(position, k.close_price, feeRate, holding) : cash
-    peak = Math.max(peak, equity)
     const regime = regimeAt(result.regimes, k.start_time)
     return {
       ...rows[i]!,
       regime: regime?.regime ?? null,
-      position: !position ? 'flat' : position.action === 'short' ? 'short' : 'long',
+      position: held.length > 1 ? 'both' : (held[0] ?? 'flat'),
       actions: ops.map((op) => op.action),
-      equity: round(equity, 2)!,
-      drawdown: round(equity / peak - 1)!,
+      books: equities,
     }
   })
 }
 
 function buildSummary(
+  { side, summary }: BacktestResult['books'][number],
   result: BacktestResult,
   trips: RoundTrip[],
   daily: DailyRow[],
   klines: KlineWithIndicators[],
-): BacktestReport['summary'] {
-  const closed = trips.filter((t) => t.status === 'closed')
+): ReportSummary {
+  const closed = trips.filter((t) => (side === 'both' || t.side === side) && t.status === 'closed')
   const wins = closed.filter((t) => t.profit > 0)
   const losses = closed.filter((t) => t.profit <= 0)
   const avg = (list: RoundTrip[], f: (t: RoundTrip) => number) =>
@@ -312,7 +337,7 @@ function buildSummary(
   const first = klines[0]
   const last = klines[klines.length - 1]
   return {
-    ...result.summary,
+    ...summary,
     avg_profit_rate: avg(closed, (t) => t.profit_rate),
     avg_win_rate: avg(wins, (t) => t.profit_rate),
     avg_loss_rate: avg(losses, (t) => t.profit_rate),
@@ -321,7 +346,7 @@ function buildSummary(
     avg_holding_days: avg(closed, (t) => t.holding_days),
     buy_and_hold_return_rate:
       first && last ? round(last.close_price / first.close_price - 1) : null,
-    max_drawdown: daily.length ? Math.min(...daily.map((d) => d.drawdown)) : 0,
+    max_drawdown: Math.min(0, ...daily.map((d) => d.books[side]?.drawdown ?? 0)),
     exit_reason_stats: [...reasonStats].map(([code, s]) => ({
       reason_code: code,
       label: reasonLabel(result.reason_labels, code),
@@ -344,7 +369,6 @@ export function buildBacktestReport(
       symbol: result.symbol,
       start_date: toUtcDate(result.start_time),
       end_date: toUtcDate(result.end_time),
-      initial_capital: result.summary.initial_capital,
       notes: [
         '数据源为币安现货日K线，日期按 UTC 切分',
         `策略：${result.market_label}策略「${result.strategy}」，规则见 strategy.rules，复刻说明见 strategy.notes`,
@@ -353,6 +377,9 @@ export function buildBacktestReport(
         'strategy_indicators 为策略自身使用的 TradingView 口径指标（字段见 strategy.indicator_labels），MACD 柱 delta = MACD - signal',
         'daily 及 indicators 为通用指标：MACD 柱为国内口径 2*(DIF-DEA)，BOLL(20,2) 为固定 2 倍标准差',
         `交易方向：${{ both: '多空都做', long: '只做多', short: '只做空' }[result.direction]}；市场阶段：${REGIME_FILTER_LABELS[result.regime]}${result.regime === 'all' ? '' : '（只在该阶段开仓，平仓规则不变，可能在其他阶段平仓）'}；止损：${result.stop_loss ? `${+(result.stop_loss * 100).toFixed(3)}%` : '无'}；空单按 1 倍、不加杠杆计算，资金费率每 8 小时 ${+(result.summary.funding_rate * 100).toFixed(4)}%（固定值，正数空单收钱、负数付钱），${result.summary.short_rate ? `借币年利率 ${+(result.summary.short_rate * 100).toFixed(3)}%，每天计息、平仓时扣除` : '未计借币利息'}`,
+        result.capital_mode === 'shared'
+          ? '多单和空单共用一笔资金轮流用，同时只持有一笔，盈利一起复利；汇总见 books 和 daily.books'
+          : '多单和空单是两本独立的账，各用自己的初始资金，互不影响：收益率、胜率、回撤都各算各的（见 books 和 daily.books），不合计',
         'round_trips 为配对后的完整交易，status=open 表示区间结束时仍持仓，profit 为浮动收益',
       ],
     },
@@ -366,6 +393,7 @@ export function buildBacktestReport(
         fee_rate: result.summary.fee_rate,
         stop_loss: result.stop_loss,
         direction: result.direction,
+        capital_mode: result.capital_mode,
         regime: result.regime,
         options: result.options,
       },
@@ -374,22 +402,25 @@ export function buildBacktestReport(
       entry_types: result.entry_types ?? {},
       indicator_labels: result.indicator_labels,
     },
-    summary: buildSummary(result, roundTrips, daily, klines),
+    books: result.books.map((b) => ({
+      side: b.side,
+      summary: buildSummary(b, result, roundTrips, daily, klines),
+    })),
     round_trips: roundTrips,
     operations: result.trades,
     pending_signals: result.pending_signals,
     regimes: result.regimes,
     daily,
     field_notes: {
-      'summary.total_return_rate': '已平仓交易的总收益率（复利，满仓滚动）',
-      'summary.equity_return_rate': '含未平仓浮动盈亏的总收益率',
-      'summary.win_rate': '盈利笔数 / 已平仓笔数（按扣费后净收益判断盈亏）',
-      'summary.total_fee': '累计支付的手续费',
-      'summary.funding_rate': '做空资金费率（每 8 小时），正数空单收钱、负数付钱',
-      'summary.total_funding': '累计收到的资金费，负数为付出，含未平仓部分',
-      'summary.short_rate': '借币年利率，按持仓市值每天计息',
-      'summary.total_interest': '累计借币利息，含未平仓部分',
-      'summary.max_drawdown': '每日收盘权益相对历史最高点的最大回撤（负数）',
+      'books.summary.total_return_rate': '这本账已平仓交易的总收益率（复利，满仓滚动）',
+      'books.summary.equity_return_rate': '含未平仓浮动盈亏的总收益率',
+      'books.summary.win_rate': '盈利笔数 / 已平仓笔数（按扣费后净收益判断盈亏）',
+      'books.summary.total_fee': '累计支付的手续费',
+      'books.summary.funding_rate': '做空资金费率（每 8 小时），正数空单收钱、负数付钱',
+      'books.summary.total_funding': '累计收到的资金费，负数为付出，含未平仓部分',
+      'books.summary.short_rate': '借币年利率，按持仓市值每天计息',
+      'books.summary.total_interest': '累计借币利息，含未平仓部分',
+      'books.summary.max_drawdown': '每日收盘权益相对历史最高点的最大回撤（负数）',
       'round_trips.max_favorable_rate': '持仓期间相对开仓价的最大浮盈，可判断是否平得太晚',
       'round_trips.max_adverse_rate': '持仓期间相对开仓价的最大浮亏，可判断止损是否合适',
       'round_trips.*.signal_date': '产生信号的日期；市价单在次日开盘成交，止损单在当日盘中成交',
@@ -399,8 +430,9 @@ export function buildBacktestReport(
       ...Object.fromEntries(Object.entries(KLINE_FIELD_NOTES).map(([k, v]) => [`daily.${k}`, v])),
       'regimes.change_rate': '该阶段首根开盘到末根收盘的涨跌幅',
       'daily.regime': '当天的市场阶段：bull=牛市，bear=熊市，range=震荡市，unknown=数据不足',
-      'daily.equity': '当天收盘后的账户权益（持仓时按收盘价平仓并扣手续费估算）',
-      'daily.drawdown': '权益相对历史最高点的回撤',
+      'daily.books.*.equity':
+        '多单账(long)、空单账(short)，或共用资金(both)当天收盘后各自的权益（持仓时按收盘价平仓并扣手续费估算）',
+      'daily.books.*.drawdown': '该账权益相对自己历史最高点的回撤',
       reason_code: Object.entries(result.reason_labels)
         .map(([k, v]) => `${k}=${v}`)
         .join('; '),

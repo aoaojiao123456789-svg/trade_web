@@ -10,9 +10,14 @@ import {
   fetchStrategies,
   isEntry,
   reasonLabel,
+  SIDE_LABELS,
+  sideOf,
   type BacktestResult,
   type Direction,
   type RegimeFilter,
+  type BookSide,
+  type CapitalMode,
+  type Side,
   REGIME_FILTER_LABELS,
   type StrategyInfo,
 } from '@/api/strategy'
@@ -28,7 +33,21 @@ const chart = useTemplateRef('chart')
 const symbol = ref('BTCUSDT')
 const startDate = ref('')
 const endDate = ref('')
-const capital = ref(10000)
+// 多单（现货）和空单（永续）是两本独立的账，各用自己的初始资金
+const longCapital = ref(10000)
+const shortCapital = ref(10000)
+// 资金方式（记录在地址栏 ?funds=）：默认各自独立；共用时多空轮流用一笔钱，同时只持有一笔
+const CAPITAL_MODES: { value: CapitalMode; label: string; title: string }[] = [
+  { value: 'separate', label: '各自独立', title: '多单、空单各用自己的资金，互不影响，各算各的' },
+  {
+    value: 'shared',
+    label: '共用一笔钱',
+    title: '多单、空单轮流用同一笔钱，盈利一起复利；手里有单子时不开反方向的单',
+  },
+]
+const capitalMode = ref<CapitalMode>(route.query.funds === 'shared' ? 'shared' : 'separate')
+// 共用时的初始资金，默认等于两边独立时的合计，便于对比
+const sharedCapital = ref(20000)
 // 单边手续费率（百分比），币安现货普通用户 0.1%，BNB 抵扣后 0.075%
 const feePercent = ref(0.1)
 // 止损比例（百分比），0 为不止损
@@ -75,6 +94,11 @@ const supportsRegime = (r: RegimeFilter) =>
 const regime = computed<RegimeFilter>(() =>
   supportsRegime(wantedRegime.value) ? wantedRegime.value : 'all',
 )
+// 本次回测会用到的账：牛市阶段只做多、熊市阶段只做空
+const usesSide = (side: Side) => {
+  const other = side === 'long' ? 'short' : 'long'
+  return direction.value !== other && !conflicts(regime.value, side)
+}
 // 当前策略各开关的取值
 const options = ref<Record<string, boolean>>({})
 
@@ -88,7 +112,6 @@ let controller: AbortController | undefined
 const exporting = ref<'' | 'json' | 'excel'>('')
 const exportError = ref('')
 
-const summary = computed(() => result.value?.summary)
 const rules = computed(() => result.value?.rules ?? null)
 const pendings = computed(() => result.value?.pending_signals ?? [])
 const trades = computed(() => result.value?.trades ?? [])
@@ -105,22 +128,30 @@ const regimeTotals = computed(() => {
   }
   return [...totals.values()]
 })
-// 多单、空单各自的平仓笔数和盈利笔数
-const sideStats = computed(() =>
-  (
-    [
-      ['多单', 'sell'],
-      ['空单', 'cover'],
-    ] as const
-  )
-    .map(([label, action]) => {
-      const closed = trades.value.filter((t) => t.action === action)
-      return { label, count: closed.length, wins: closed.filter((t) => t.profit! > 0).length }
+// 多单、空单各算各的，不合计收益率
+const books = computed(() => result.value?.books ?? [])
+// 某本账的操作；共用资金时全部操作都在一本账里
+const bookTrades = (side: BookSide) =>
+  trades.value.filter((t) => side === 'both' || sideOf(t.action) === side)
+// 区间结束时仍持仓的那笔开仓：持仓账的最后一笔操作
+const openTrade = (side: BookSide) => bookTrades(side).pop()
+const holdingLabel = (side: BookSide) => {
+  const open = openTrade(side)
+  return open ? `持有${SIDE_LABELS[sideOf(open.action)]}` : '空仓'
+}
+// 共用资金时，多单、空单各自的平仓笔数和盈利笔数
+const sideWins = computed(() =>
+  (['long', 'short'] as const)
+    .map((side) => {
+      const closed = bookTrades(side).filter((t) => t.profit !== null)
+      const wins = closed.filter((t) => t.profit! > 0).length
+      return `${SIDE_LABELS[side]} ${wins} / ${closed.length}`
     })
-    .filter((s) => s.count > 0),
+    .join('，'),
 )
-// 最后一笔是开仓说明区间结束时仍持仓
-const openTradeIndex = computed(() => (summary.value?.holding ? trades.value.length - 1 : -1))
+const openTrades = computed(
+  () => new Set(books.value.filter((b) => b.summary.holding).map((b) => openTrade(b.side))),
+)
 
 const signClass = (v: number | null | undefined) =>
   v === null || v === undefined || v === 0 ? '' : v > 0 ? 'up' : 'down'
@@ -147,6 +178,13 @@ function selectDirection(d: Direction) {
   load()
 }
 
+function selectCapitalMode(mode: CapitalMode) {
+  if (mode === capitalMode.value) return
+  capitalMode.value = mode
+  router.replace({ query: { ...route.query, funds: mode } })
+  load()
+}
+
 function selectRegime(r: RegimeFilter) {
   if (r === regime.value) return
   wantedRegime.value = r
@@ -160,8 +198,12 @@ async function load() {
     error.value = '开始日期不能晚于结束日期'
     return
   }
-  if (!(capital.value > 0)) {
+  if (capitalMode.value === 'shared' && !(sharedCapital.value > 0)) {
     error.value = '初始资金必须大于 0'
+    return
+  }
+  if (capitalMode.value === 'separate' && !(longCapital.value > 0 && shortCapital.value > 0)) {
+    error.value = '多单、空单的初始资金都必须大于 0'
     return
   }
   if (!(feePercent.value >= 0 && feePercent.value <= 1)) {
@@ -195,7 +237,10 @@ async function load() {
       fetchBacktest(
         {
           ...query,
-          capital: capital.value,
+          capitalMode: capitalMode.value,
+          ...(capitalMode.value === 'shared'
+            ? { capital: sharedCapital.value }
+            : { longCapital: longCapital.value, shortCapital: shortCapital.value }),
           feeRate: feePercent.value / 100,
           stopLoss: stopPercent.value / 100,
           fundingRate: fundingPercent.value / 100,
@@ -294,14 +339,60 @@ onMounted(async () => {
       @search="load"
     >
       <div class="field">
-        <label for="capital">初始资金 (USDT)</label>
+        <span class="field-label">资金方式</span>
+        <div class="directions" role="group" aria-label="资金方式">
+          <button
+            v-for="m in CAPITAL_MODES"
+            :key="m.value"
+            type="button"
+            class="btn"
+            :class="{ active: m.value === capitalMode }"
+            :aria-pressed="m.value === capitalMode"
+            :title="m.title"
+            @click="selectCapitalMode(m.value)"
+          >
+            {{ m.label }}
+          </button>
+        </div>
+      </div>
+      <div v-if="capitalMode === 'shared'" class="field">
+        <label for="shared-capital">共用初始资金 (USDT)</label>
         <input
-          id="capital"
-          v-model.number="capital"
+          id="shared-capital"
+          v-model.number="sharedCapital"
           class="input capital"
           type="number"
           min="1"
           step="1000"
+          title="多单、空单轮流用这一笔钱"
+          @change="load"
+        />
+      </div>
+      <div v-if="capitalMode === 'separate'" class="field">
+        <label for="long-capital">多单初始资金 (USDT)</label>
+        <input
+          id="long-capital"
+          v-model.number="longCapital"
+          class="input capital"
+          type="number"
+          min="1"
+          step="1000"
+          title="只用来做多单，和空单的资金互不影响"
+          :disabled="!usesSide('long')"
+          @change="load"
+        />
+      </div>
+      <div v-if="capitalMode === 'separate'" class="field">
+        <label for="short-capital">空单初始资金 (USDT)</label>
+        <input
+          id="short-capital"
+          v-model.number="shortCapital"
+          class="input capital"
+          type="number"
+          min="1"
+          step="1000"
+          title="只用来做空单，和多单的资金互不影响"
+          :disabled="!usesSide('short')"
           @change="load"
         />
       </div>
@@ -493,63 +584,57 @@ onMounted(async () => {
       <span class="muted">{{ pending.reason }}</span>
     </div>
 
-    <div v-if="summary" class="stats">
-      <div class="stat">
-        <span class="label">总收益率（已平仓）</span>
-        <span class="value" :class="signClass(summary.total_return_rate)">
-          {{ formatPercent(summary.total_return_rate) }}
-        </span>
-        <span class="sub">收益 {{ formatMoney(summary.total_profit) }}（已扣手续费）</span>
-      </div>
-      <div class="stat">
-        <span class="label">胜率</span>
-        <span class="value">
-          {{ summary.trade_count ? formatPercent(summary.win_rate).replace('+', '') : '-' }}
-        </span>
-        <span class="sub">盈利 {{ summary.win_count }} / 平仓 {{ summary.trade_count }} 笔</span>
-        <span v-if="sideStats.length > 1" class="sub">
-          <template v-for="(s, i) in sideStats" :key="s.label"
-            >{{ i ? '，' : '' }}{{ s.label }} {{ s.wins }} / {{ s.count }}</template
-          >
-        </span>
-      </div>
-      <div class="stat">
-        <span class="label">累计手续费</span>
-        <span class="value">{{ formatPrice(summary.total_fee) }}</span>
-        <span class="sub">
-          费率 {{ (summary.fee_rate * 100).toFixed(3).replace(/\.?0+$/, '') }}% / 边，占初始资金
-          {{ formatPercent(summary.total_fee / summary.initial_capital).replace('+', '') }}
-        </span>
-        <span v-if="summary.total_funding !== 0" class="sub">
-          空单{{ summary.total_funding > 0 ? '收到' : '付出' }}资金费
-          {{ formatPrice(Math.abs(summary.total_funding)) }}
-        </span>
-        <span v-if="summary.total_interest > 0" class="sub">
-          另付借币利息 {{ formatPrice(summary.total_interest) }}（年利率
-          {{ +(summary.short_rate * 100).toFixed(3) }}%）
-        </span>
-      </div>
-      <div class="stat">
-        <span class="label">期末权益（含持仓）</span>
-        <span class="value">{{ formatPrice(summary.equity) }}</span>
-        <span class="sub" :class="signClass(summary.equity_return_rate)">
-          {{ formatPercent(summary.equity_return_rate) }}
-        </span>
-      </div>
-      <div class="stat">
-        <span class="label">当前持仓</span>
-        <span class="value">{{
-          !summary.holding
-            ? '空仓'
-            : trades[openTradeIndex]?.action === 'short'
-              ? '持有空单'
-              : '持有多单'
-        }}</span>
-        <span v-if="summary.holding" class="sub" :class="signClass(summary.floating_profit)">
-          浮动 {{ formatMoney(summary.floating_profit) }} ({{
-            formatPercent(summary.floating_profit_rate)
-          }})
-        </span>
+    <div v-for="{ side, summary: s } in books" :key="side" class="book">
+      <h3 class="book-title">
+        {{ SIDE_LABELS[side] }}
+        <span class="muted">初始资金 {{ formatPrice(s.initial_capital) }} USDT</span>
+      </h3>
+      <div class="stats">
+        <div class="stat">
+          <span class="label">总收益率（已平仓）</span>
+          <span class="value" :class="signClass(s.total_return_rate)">
+            {{ formatPercent(s.total_return_rate) }}
+          </span>
+          <span class="sub">收益 {{ formatMoney(s.total_profit) }}（已扣手续费）</span>
+        </div>
+        <div class="stat">
+          <span class="label">期末权益（含持仓）</span>
+          <span class="value">{{ formatPrice(s.equity) }}</span>
+          <span class="sub" :class="signClass(s.equity_return_rate)">
+            {{ formatPercent(s.equity_return_rate) }}
+          </span>
+        </div>
+        <div class="stat">
+          <span class="label">胜率</span>
+          <span class="value">
+            {{ s.trade_count ? formatPercent(s.win_rate).replace('+', '') : '-' }}
+          </span>
+          <span class="sub">盈利 {{ s.win_count }} / 平仓 {{ s.trade_count }} 笔</span>
+          <span v-if="side === 'both'" class="sub">{{ sideWins }}</span>
+        </div>
+        <div class="stat">
+          <span class="label">累计手续费</span>
+          <span class="value">{{ formatPrice(s.total_fee) }}</span>
+          <span class="sub">
+            费率 {{ (s.fee_rate * 100).toFixed(3).replace(/\.?0+$/, '') }}% / 边，占初始资金
+            {{ formatPercent(s.total_fee / s.initial_capital).replace('+', '') }}
+          </span>
+          <span v-if="s.total_funding !== 0" class="sub">
+            {{ s.total_funding > 0 ? '收到' : '付出' }}资金费
+            {{ formatPrice(Math.abs(s.total_funding)) }}
+          </span>
+          <span v-if="s.total_interest > 0" class="sub">
+            另付借币利息 {{ formatPrice(s.total_interest) }}（年利率
+            {{ +(s.short_rate * 100).toFixed(3) }}%）
+          </span>
+        </div>
+        <div class="stat">
+          <span class="label">当前持仓</span>
+          <span class="value">{{ s.holding ? holdingLabel(side) : '空仓' }}</span>
+          <span v-if="s.holding" class="sub" :class="signClass(s.floating_profit)">
+            浮动 {{ formatMoney(s.floating_profit) }} ({{ formatPercent(s.floating_profit_rate) }})
+          </span>
+        </div>
       </div>
     </div>
 
@@ -611,7 +696,7 @@ onMounted(async () => {
         </thead>
         <tbody>
           <tr
-            v-for="(t, i) in trades"
+            v-for="t in trades"
             :key="`${t.time}-${t.action}`"
             class="trade-row"
             :class="{ entry: isEntry(t.action) }"
@@ -635,7 +720,7 @@ onMounted(async () => {
             </td>
             <td :class="signClass(t.profit)">
               <template v-if="t.profit !== null">{{ formatMoney(t.profit) }}</template>
-              <span v-else-if="i === openTradeIndex" class="muted">持仓中</span>
+              <span v-else-if="openTrades.has(t)" class="muted">持仓中</span>
               <span v-else class="muted">-</span>
             </td>
             <td :class="signClass(t.profit_rate)">
@@ -662,6 +747,21 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.book {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.book-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.book-title .muted {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: 400;
+}
 .strategy-tabs {
   display: flex;
   flex-wrap: wrap;

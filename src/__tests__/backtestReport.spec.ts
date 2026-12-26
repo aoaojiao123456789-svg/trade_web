@@ -48,7 +48,7 @@ const klines = [
   kline(5, 99),
 ]
 
-const result: BacktestResult = {
+const baseResult: Omit<BacktestResult, 'books'> = {
   strategy_id: 'bull_24x',
   strategy: 'test',
   market: 'bull',
@@ -95,6 +95,7 @@ const result: BacktestResult = {
       change_rate: -0.1,
     },
   ],
+  capital_mode: 'separate',
   trades: [
     {
       action: 'buy',
@@ -167,6 +168,11 @@ const result: BacktestResult = {
   },
 }
 
+const result: BacktestResult = {
+  ...baseResult,
+  books: [{ side: 'long', summary: baseResult.summary }],
+}
+
 describe('buildBacktestReport', () => {
   const report = buildBacktestReport(result, klines)
 
@@ -201,15 +207,15 @@ describe('buildBacktestReport', () => {
     expect(d.map((x) => x.actions)).toEqual([[], ['buy'], [], ['sell'], ['buy'], []])
     expect(d.map((x) => x.regime)).toEqual(['range', 'range', 'range', 'bull', 'bull', 'bull'])
     expect(report.regimes).toHaveLength(2)
-    expect(d[0]!.equity).toBe(1000)
-    expect(d[2]!.equity).toBe(1050)
-    expect(d[3]!.equity).toBe(1200)
-    expect(d[5]!.equity).toBeCloseTo((1200 / 110) * 99, 2)
-    expect(report.summary.max_drawdown).toBeCloseTo(99 / 110 - 1, 6)
+    expect(d[0]!.books.long!.equity).toBe(1000)
+    expect(d[2]!.books.long!.equity).toBe(1050)
+    expect(d[3]!.books.long!.equity).toBe(1200)
+    expect(d[5]!.books.long!.equity).toBeCloseTo((1200 / 110) * 99, 2)
+    expect(report.books[0]!.summary.max_drawdown).toBeCloseTo(99 / 110 - 1, 6)
   })
 
   it('汇总统计', () => {
-    const s = report.summary
+    const s = report.books[0]!.summary
     expect(s.avg_profit_rate).toBeCloseTo(0.2)
     expect(s.max_consecutive_losses).toBe(0)
     expect(s.buy_and_hold_return_rate).toBeCloseTo(99 / 95 - 1, 6)
@@ -229,7 +235,7 @@ describe('buildBacktestReport', () => {
 })
 
 describe('buildBacktestReport 空单', () => {
-  // 第1天 100 买入，第3天 120 卖出并反手开空，之后跌到 99，区间结束仍持有空单
+  // 多单账 1000：第1天 100 买入，第3天 120 卖出；空单账 1200：第3天 120 开空，之后跌到 99，区间结束仍持有
   const [buy, sell] = result.trades
   const short = {
     ...sell!,
@@ -240,9 +246,14 @@ describe('buildBacktestReport 空单', () => {
     profit: null,
     profit_rate: null,
   }
-  const open = buildBacktestReport({ ...result, trades: [buy!, sell!, short] }, klines)
+  const books = [
+    { side: 'long' as const, summary: result.summary },
+    { side: 'short' as const, summary: { ...result.summary, initial_capital: 1200 } },
+  ]
+  const both = { ...result, books, summary: { ...result.summary, initial_capital: 2200 } }
+  const open = buildBacktestReport({ ...both, trades: [buy!, sell!, short] }, klines)
 
-  it('反手时同一天先平多再开空，权益随下跌增加', () => {
+  it('两本账的权益各算各的，空单随下跌增加', () => {
     expect(open.daily.map((d) => d.position)).toEqual([
       'flat',
       'long',
@@ -252,8 +263,15 @@ describe('buildBacktestReport 空单', () => {
       'short',
     ])
     expect(open.daily[3]!.actions).toEqual(['sell', 'short'])
-    expect(open.daily[3]!.equity).toBe(1200)
-    expect(open.daily[5]!.equity).toBe(1200 + 10 * (120 - 99))
+    expect(open.daily[0]!.books).toMatchObject({ long: { equity: 1000 }, short: { equity: 1200 } })
+    expect(open.daily[3]!.books).toMatchObject({ long: { equity: 1200 }, short: { equity: 1200 } })
+    expect(open.daily[5]!.books).toMatchObject({ long: { equity: 1200 }, short: { equity: 1410 } })
+    // 多单的回撤和平仓统计不受空单影响
+    expect(open.books.map((b) => [b.side, b.summary.avg_profit_rate])).toEqual([
+      ['long', 0.2],
+      ['short', null],
+    ])
+    expect(open.books[1]!.summary.exit_reason_stats).toEqual([])
   })
 
   it('空单的收益和浮盈浮亏方向与多单相反', () => {
@@ -264,12 +282,12 @@ describe('buildBacktestReport 空单', () => {
 
   it('未平空单按收盘市值每天扣利息', () => {
     // 年利率 36.5%，每天 0.1%：第3～5天收盘 120、110、99，共 10 × 329 × 0.001 = 3.29
-    const summary = { ...result.summary, short_rate: 0.365 }
-    const r = buildBacktestReport({ ...result, summary, trades: [buy!, sell!, short] }, klines)
+    const summary = { ...both.summary, short_rate: 0.365 }
+    const r = buildBacktestReport({ ...both, summary, trades: [buy!, sell!, short] }, klines)
     expect(r.round_trips[0]!.interest).toBe(0)
     expect(r.round_trips[1]).toMatchObject({ interest: 3.29, profit: 206.71 })
-    expect(r.daily[3]!.equity).toBe(1198.8)
-    expect(r.daily[5]!.equity).toBe(1406.71)
+    expect(r.daily[3]!.books.short!.equity).toBe(1198.8)
+    expect(r.daily[5]!.books.short!.equity).toBe(1406.71)
   })
 
   it('未平空单按收盘市值每天计资金费，正费率收钱、负费率付钱', () => {
@@ -278,12 +296,12 @@ describe('buildBacktestReport 空单', () => {
       [0.001, 9.87],
       [-0.001, -9.87],
     ] as const) {
-      const summary = { ...result.summary, funding_rate: rate }
-      const r = buildBacktestReport({ ...result, summary, trades: [buy!, sell!, short] }, klines)
+      const summary = { ...both.summary, funding_rate: rate }
+      const r = buildBacktestReport({ ...both, summary, trades: [buy!, sell!, short] }, klines)
       expect(r.round_trips[0]!.funding).toBe(0)
       expect(r.round_trips[1]!.funding).toBe(funding)
       expect(r.round_trips[1]!.profit).toBeCloseTo(210 + funding, 2)
-      expect(r.daily[5]!.equity).toBeCloseTo(1410 + funding, 2)
+      expect(r.daily[5]!.books.short!.equity).toBeCloseTo(1410 + funding, 2)
     }
   })
 
@@ -298,12 +316,58 @@ describe('buildBacktestReport 空单', () => {
       profit: 210,
       profit_rate: 0.175,
     }
-    const r = buildBacktestReport({ ...result, trades: [buy!, sell!, short, cover] }, klines)
+    const r = buildBacktestReport({ ...both, trades: [buy!, sell!, short, cover] }, klines)
     expect(r.round_trips.map((t) => [t.side, t.status, t.profit])).toEqual([
       ['long', 'closed', 200],
       ['short', 'closed', 210],
     ])
-    expect(r.daily[5]).toMatchObject({ position: 'flat', actions: ['cover'], equity: 1410 })
+    expect(r.daily[5]).toMatchObject({
+      position: 'flat',
+      actions: ['cover'],
+      books: { long: { equity: 1200 }, short: { equity: 1410 } },
+    })
+  })
+
+  it('共用资金时多空在同一本账里，权益接着滚', () => {
+    const shared = {
+      ...result,
+      capital_mode: 'shared' as const,
+      books: [{ side: 'both' as const, summary: result.summary }],
+    }
+    const r = buildBacktestReport({ ...shared, trades: [buy!, sell!, short] }, klines)
+    expect(r.daily.map((d) => d.position)).toEqual([
+      'flat',
+      'long',
+      'long',
+      'short',
+      'short',
+      'short',
+    ])
+    expect(r.daily.map((d) => d.books.both!.equity).slice(3)[0]).toBe(1200)
+    expect(r.daily[5]!.books).toMatchObject({ both: { equity: 1200 + 10 * (120 - 99) } })
+    expect(r.books).toHaveLength(1)
+    expect(r.books[0]!.summary.avg_profit_rate).toBeCloseTo(0.2)
+    expect(r.strategy.params.capital_mode).toBe('shared')
+  })
+
+  it('多空同时持有时各自配对，互不影响', () => {
+    // 空单第2天就开，和多单重叠到第3天
+    const early = { ...short, time: T0 + 2 * DAY, signal_time: T0 + DAY }
+    const r = buildBacktestReport({ ...both, trades: [buy!, early, sell!] }, klines)
+    expect(r.round_trips.map((t) => [t.side, t.status])).toEqual([
+      ['long', 'closed'],
+      ['short', 'open'],
+    ])
+    expect(r.round_trips[0]!.profit).toBe(200)
+    expect(r.daily.map((d) => d.position)).toEqual([
+      'flat',
+      'long',
+      'both',
+      'short',
+      'short',
+      'short',
+    ])
+    expect(r.books).toHaveLength(2)
   })
 })
 
@@ -346,9 +410,9 @@ describe('buildBacktestReport 手续费', () => {
   })
 
   it('每日权益按扣费后的变现价值计算', () => {
-    expect(report.daily[0]!.equity).toBe(1000)
-    expect(report.daily[1]!.equity).toBeCloseTo(9.99 * 100 * 0.999, 2)
-    expect(report.daily[2]!.equity).toBeCloseTo(1197.6, 2)
+    expect(report.daily[0]!.books.long!.equity).toBe(1000)
+    expect(report.daily[1]!.books.long!.equity).toBeCloseTo(9.99 * 100 * 0.999, 2)
+    expect(report.daily[2]!.books.long!.equity).toBeCloseTo(1197.6, 2)
     expect(report.strategy.params.fee_rate).toBe(fee)
     expect(report.meta.notes.join()).toContain('0.001')
   })
