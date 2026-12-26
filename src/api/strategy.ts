@@ -70,14 +70,39 @@ export interface StrategyInfo {
   directions: Direction[]
 }
 
+/** 一类单子的开仓、平仓规则 */
+export interface Setup {
+  /** 对应的开仓原因代码 */
+  code: ReasonCode
+  side: 'long' | 'short'
+  label: string
+  /** 开仓条件，须同时满足 */
+  entry: string[]
+  /** 平仓条件，满足任一条即可 */
+  exit: string[]
+}
+
+/** 一个市场阶段下的各类单子 */
+export interface RuleGroup {
+  market: Market
+  label: string
+  /** 怎么判断处于该阶段 */
+  when: string
+  setups: Setup[]
+}
+
+/** 对多类单子都适用的规则，side 为只与该方向有关 */
+export interface CommonRule {
+  side: Direction
+  text: string
+}
+
 export interface StrategyRules {
+  groups: RuleGroup[]
+  common: CommonRule[]
+  /** 用到的指标及参数 */
   indicators: string
-  buy: string
-  sell: string
-  /** 开空、平空规则，不支持做空时为空；buy/sell 在只做空的策略中为空 */
-  short: string
-  cover: string
-  /** 止损规则，不止损时为空 */
+  /** 不止损时为空 */
   stop_loss: string
   execution: string
 }

@@ -56,10 +56,17 @@ const baseResult: Omit<BacktestResult, 'books'> = {
   notes: ['复刻说明'],
   rules: {
     indicators: 'i',
-    buy: 'b',
-    sell: 's',
-    short: '',
-    cover: '',
+    groups: [
+      {
+        market: 'bull',
+        label: '牛市',
+        when: '均线多头排列',
+        setups: [
+          { code: 'bull_momentum', side: 'long', label: '追涨单', entry: ['上涨'], exit: ['下跌'] },
+        ],
+      },
+    ],
+    common: [],
     stop_loss: '',
     execution: '次日开盘价成交',
   },

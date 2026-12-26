@@ -1,3 +1,4 @@
+import { commonRules, ruleRows } from './strategyRules'
 import type { Row } from 'write-excel-file/browser'
 import {
   ACTION_LABELS,
@@ -17,16 +18,24 @@ function summarySheet(r: BacktestReport): SheetDef {
     title,
     ...r.books.map((b) => cell(b.summary)),
   ]
+  const { direction } = r.strategy.params
   const rows: Row[] = [
     header(['项目', '值']),
     ['交易对', r.meta.symbol],
     ['区间', `${r.meta.start_date} ~ ${r.meta.end_date} (UTC)`],
     ['策略', `${r.strategy.market_label}策略 · ${r.strategy.name}`],
     ['指标', r.strategy.rules.indicators],
-    ['买入规则', r.strategy.rules.buy || '不做多'],
-    ['卖出规则', r.strategy.rules.sell || '-'],
-    ['开空规则', r.strategy.rules.short || '不做空'],
-    ['平空规则', r.strategy.rules.cover || '-'],
+    ...ruleRows(r.strategy.rules, direction).map(({ group, setup }): Row => [
+      `${group.label} · ${setup.label}`,
+      `${setup.side === 'long' ? '买入' : '开空'}：${setup.entry.join('，且 ')}。平仓：${setup.exit.join('；或 ')}`,
+    ]),
+    ...(r.strategy.rules.groups ?? []).map((g): Row => [`${g.label}怎么判断`, g.when]),
+    [
+      '通用规则',
+      commonRules(r.strategy.rules, direction)
+        .map((c) => c.text)
+        .join('；') || '-',
+    ],
     ['止损规则', r.strategy.rules.stop_loss || '不止损'],
     [
       '交易方向',

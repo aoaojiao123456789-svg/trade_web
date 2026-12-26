@@ -23,6 +23,7 @@ import {
 } from '@/api/strategy'
 import { fetchDailyKlineIndicators, type KlineWithIndicators } from '@/api/kline'
 import { buildBacktestReport, exportReportJson } from '@/utils/backtestReport'
+import { commonRules, ruleRows } from '@/utils/strategyRules'
 import { formatPercent, formatPrice, toUtcDate, utcDateToMs } from '@/utils/format'
 
 const route = useRoute()
@@ -113,6 +114,12 @@ const exporting = ref<'' | 'json' | 'excel'>('')
 const exportError = ref('')
 
 const rules = computed(() => result.value?.rules ?? null)
+const setupRows = computed(() =>
+  result.value ? ruleRows(result.value.rules, result.value.direction) : [],
+)
+const sharedRules = computed(() =>
+  result.value ? commonRules(result.value.rules, result.value.direction) : [],
+)
 const pendings = computed(() => result.value?.pending_signals ?? [])
 const trades = computed(() => result.value?.trades ?? [])
 const regimes = computed(() => result.value?.regimes ?? [])
@@ -543,19 +550,59 @@ onMounted(async () => {
           </button>
         </div>
       </div>
+      <div v-if="setupRows.length" class="rules-wrap">
+        <table class="rules-table">
+          <thead>
+            <tr>
+              <th scope="col">阶段</th>
+              <th scope="col">方向</th>
+              <th scope="col">单子</th>
+              <th scope="col">什么时候开 <small>同时满足</small></th>
+              <th scope="col">什么时候平 <small>满足任一条</small></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="{ group, setup, groupSpan, sideSpan } in setupRows"
+              :key="setup.code"
+              :class="{ first: groupSpan }"
+            >
+              <th v-if="groupSpan" scope="rowgroup" :rowspan="groupSpan" class="phase">
+                <span class="market-tag" :class="group.market">{{ group.label }}</span>
+                <p>{{ group.when }}</p>
+              </th>
+              <td v-if="sideSpan" :rowspan="sideSpan">
+                <span class="tag" :class="setup.side === 'long' ? 'buy' : 'short'">{{
+                  setup.side === 'long' ? '做多' : '做空'
+                }}</span>
+              </td>
+              <td class="setup-name">{{ setup.label }}</td>
+              <td>
+                <ul>
+                  <li v-for="x in setup.entry" :key="x">{{ x }}</li>
+                </ul>
+              </td>
+              <td>
+                <ul>
+                  <li v-for="x in setup.exit" :key="x">{{ x }}</li>
+                </ul>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <h4 class="rules-title">通用规则</h4>
       <ul>
-        <li><b>指标</b>：{{ rules.indicators }}</li>
-        <template v-if="rules.buy && result.direction !== 'short'">
-          <li><b>买入</b>：{{ rules.buy }}</li>
-          <li><b>卖出</b>：{{ rules.sell }}</li>
-        </template>
-        <template v-if="rules.short && result.direction !== 'long'">
-          <li><b>开空</b>：{{ rules.short }}</li>
-          <li><b>平空</b>：{{ rules.cover }}</li>
-        </template>
         <li v-if="rules.stop_loss"><b>止损</b>：{{ rules.stop_loss }}</li>
-        <li>{{ rules.execution }}</li>
+        <li v-for="c in sharedRules" :key="c.text">{{ c.text }}</li>
       </ul>
+      <details class="notes">
+        <summary>成交和费用怎么算</summary>
+        <ul>
+          <li>{{ rules.execution }}</li>
+          <li>指标参数：{{ rules.indicators }}</li>
+        </ul>
+      </details>
       <details v-if="result.notes.length" class="notes">
         <summary>复刻说明</summary>
         <ul>
@@ -967,6 +1014,61 @@ onMounted(async () => {
   padding-left: 18px;
   color: var(--text-muted);
   line-height: 1.8;
+}
+.rules-wrap {
+  overflow-x: auto;
+}
+.rules-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  line-height: 1.6;
+}
+.rules-table th,
+.rules-table td {
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  font-weight: 400;
+}
+.rules-table thead th {
+  border-top: 0;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.rules-table small {
+  margin-left: 4px;
+  font-size: 12px;
+  opacity: 0.8;
+}
+.rules-table .first > * {
+  border-top-width: 2px;
+}
+.rules-table .phase {
+  width: 190px;
+}
+.rules-table .phase p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.rules-table .tag {
+  white-space: nowrap;
+}
+.rules-table .setup-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.rules-table ul {
+  padding-left: 14px;
+  color: var(--text);
+  line-height: inherit;
+}
+.rules-title {
+  margin: 10px 0 2px;
+  font-size: 13px;
+  font-weight: 600;
 }
 .strategy b {
   color: var(--text);
