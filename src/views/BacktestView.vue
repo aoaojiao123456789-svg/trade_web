@@ -756,6 +756,7 @@ onMounted(async () => {
         ref="chart"
         :klines="klines"
         :trades="trades"
+        :held-signals="result?.held_signals"
         :regimes="regimes"
         :entry-types="result?.entry_types"
       />

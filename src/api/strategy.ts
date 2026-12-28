@@ -1,4 +1,5 @@
 import { request, type DailyKlineQuery } from './kline'
+import { formatPercent, formatPrice, toUtcDate } from '@/utils/format'
 
 /** 买卖原因代码，由各策略定义，中文标签见 reason_labels */
 export type ReasonCode = string
@@ -213,6 +214,32 @@ export interface PendingSignal {
   indicators: StrategyIndicators
 }
 
+/** 持仓期间新出现的开仓信号：没有成交，不计入交易和收益，只供展示 */
+export interface HeldSignal {
+  action: TradeAction
+  reason_code: ReasonCode
+  reason: string
+  signal_time: number
+  /** 持仓期间连续出现的天数 */
+  days: number
+  plan?: TradePlan | null
+  /** 如果当时跟了，按规则的卖点；还没到卖点时为空 */
+  exit?: HeldExit | null
+  /** 跟了且还没卖出时，到最后收盘的收益率（扣费后）；还没成交时为空 */
+  hold_rate?: number | null
+}
+
+/** 跟了持仓期间的信号后，按规则平仓的那一天；下一天开盘才成交时 time、price、profit_rate 为空 */
+export interface HeldExit {
+  action: TradeAction
+  reason_code: ReasonCode
+  reason: string
+  signal_time: number
+  time: number | null
+  price: number | null
+  profit_rate: number | null
+}
+
 /** 区间内一段连续处于同一市场阶段的K线 */
 export interface RegimeSegment {
   regime: 'bull' | 'bear' | 'range' | 'unknown'
@@ -251,6 +278,8 @@ export interface BacktestResult {
   capital_mode: CapitalMode
   /** 待执行信号；多单、空单可能各有一个 */
   pending_signals: PendingSignal[]
+  /** 持仓期间新出现的开仓信号，按时间升序 */
+  held_signals: HeldSignal[]
   direction: Direction
   /** 本次回测只在该市场阶段开仓，all 为不限 */
   regime: RegimeFilter
@@ -347,4 +376,28 @@ export function splitReason(reason: string) {
   const at = reason.indexOf('⚠')
   if (at < 0) return { text: reason, tip: '' }
   return { text: reason.slice(0, at).replace(/。\s*$/, ''), tip: reason.slice(at) }
+}
+
+/**
+ * 图上同一天的几个灰色卖点合成的文字，从上到下每项一行，如「卖」「+5%」或「卖」「3笔」。
+ * 只写整数，免得和旁边的标记叠在一起，准确数字在图例里；还没成交时只写卖或平
+ */
+export function heldExitLines(exits: HeldExit[]) {
+  const name = exits[0]?.action === 'cover' ? '平' : '卖'
+  if (exits.length > 1) return [name, `${exits.length}笔`]
+  const rate = exits[0]?.profit_rate ?? null
+  if (rate === null) return [name]
+  const percent = Math.round(rate * 100) || 0 // 去掉 -0
+  return [name, `${percent > 0 ? '+' : ''}${percent}%`]
+}
+
+/** 持仓期间的信号如果当时跟了，结果怎样 */
+export function heldOutcomeText(h: HeldSignal) {
+  const verb = h.action === 'short' ? '平空' : '卖出'
+  const now = h.hold_rate == null ? '' : `到最后一天收盘 ${formatPercent(h.hold_rate)}`
+  if (h.exit?.time && h.exit.price !== null && h.exit.profit_rate !== null) {
+    return `如果跟了：${toUtcDate(h.exit.time)} 以 ${formatPrice(h.exit.price)} ${verb}，${formatPercent(h.exit.profit_rate)}`
+  }
+  if (h.exit) return `如果跟了：下一个交易日开盘${verb}，${now}`
+  return now ? `如果跟了：还没到${verb}的时候，${now}` : '如果跟了：还没成交'
 }
