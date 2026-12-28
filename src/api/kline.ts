@@ -48,6 +48,8 @@ export async function request<T>(
   query: DailyKlineQuery | null,
   signal?: AbortSignal,
   extra?: Record<string, string>,
+  /** 有值时用 POST 以 JSON 提交 */
+  json?: object,
 ): Promise<T> {
   const params = new URLSearchParams(extra)
   if (query) {
@@ -56,7 +58,14 @@ export async function request<T>(
     if (query.endTime !== undefined) params.set('end_time', String(query.endTime))
   }
 
-  const resp = await fetch(`${API_BASE}${path}?${params}`, { signal })
+  const resp = await fetch(`${API_BASE}${path}?${params}`, {
+    signal,
+    ...(json && {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(json),
+    }),
+  })
   const body = await resp.json().catch(() => null)
   if (!resp.ok) {
     throw new Error(body?.msg || `请求失败: HTTP ${resp.status}`)

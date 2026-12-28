@@ -136,10 +136,12 @@ function roundTripSheet(r: BacktestReport): SheetDef {
       '净收益率',
       '期间最大浮盈',
       '期间最大浮亏',
+      '开仓时盈亏比',
       ...indicators.map((c) => `开仓信号日${c.label}`),
       ...indicators.map((c) => `平仓信号日${c.label}`),
       '开仓说明',
       '开仓原因',
+      '压力位、认错位、盈亏比',
       '平仓原因说明',
     ]),
   ]
@@ -167,10 +169,12 @@ function roundTripSheet(r: BacktestReport): SheetDef {
       pct(t.profit_rate),
       pct(t.max_favorable_rate),
       pct(t.max_adverse_rate),
+      num(t.entry.plan?.ratio),
       ...ind(t.entry),
       ...ind(t.exit),
       text(r.strategy.entry_types[t.entry.reason_code]?.why),
       t.entry.reason,
+      text(t.entry.plan?.lines.join('\n')),
       text(t.exit?.reason),
     ])
   }
@@ -178,7 +182,7 @@ function roundTripSheet(r: BacktestReport): SheetDef {
     sheet: '交易明细',
     data: rows,
     stickyRowsCount: 1,
-    columns: rows[0]!.map((_, i) => ({ width: i >= rows[0]!.length - 3 ? 50 : 12 })),
+    columns: rows[0]!.map((_, i) => ({ width: i >= rows[0]!.length - 4 ? 50 : 12 })),
   }
 }
 

@@ -8,6 +8,7 @@ import { RouterLink, RouterView } from 'vue-router'
       <span class="brand">Trade</span>
       <RouterLink to="/kline">日K线</RouterLink>
       <RouterLink to="/backtest">策略回测</RouterLink>
+      <RouterLink to="/positions">我的持仓</RouterLink>
     </nav>
     <main class="main">
       <RouterView />

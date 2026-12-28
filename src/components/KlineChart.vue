@@ -406,6 +406,9 @@ watch(subIndicator, buildSub)
           <span v-if="splitReason(t.reason).tip" class="reason-tip">{{
             splitReason(t.reason).tip
           }}</span>
+          <template v-if="t.plan">
+            <span v-for="line in t.plan.lines" :key="line" class="reason">{{ line }}</span>
+          </template>
         </div>
         <div v-if="mainLegend.length" class="legend-row">
           <span class="name">{{ mainIndicator === 'BOLL' ? 'BOLL(20,2)' : 'MA' }}</span>

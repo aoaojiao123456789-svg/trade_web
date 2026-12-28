@@ -112,6 +112,14 @@ export interface StrategyRules {
 /** 信号K线的价格与策略指标（数据不足的指标缺省），字段见 indicator_labels */
 export type StrategyIndicators = Record<string, number>
 
+/** 开仓时的压力位（空单为支撑位）、认错位、盈亏比，按信号当天收盘价估算，仅供参考 */
+export interface TradePlan {
+  /** 依次为压力位、认错位、盈亏比的说明 */
+  lines: string[]
+  /** 盈亏比，算不出时为 null */
+  ratio: number | null
+}
+
 export interface BacktestTrade {
   action: TradeAction
   /** 成交日（开盘时间，毫秒） */
@@ -137,6 +145,8 @@ export interface BacktestTrade {
   profit: number | null
   /** 本笔净收益率，仅平仓有值 */
   profit_rate: number | null
+  /** 仅开仓有值 */
+  plan?: TradePlan | null
 }
 
 /** 多单账或空单账 */
@@ -198,6 +208,8 @@ export interface PendingSignal {
   reason_code: ReasonCode
   reason: string
   signal_time: number
+  /** 仅开仓有值 */
+  plan?: TradePlan | null
   indicators: StrategyIndicators
 }
 

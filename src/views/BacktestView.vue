@@ -692,6 +692,9 @@ onMounted(async () => {
       <span v-if="splitReason(pending.reason).tip" class="reason-tip">{{
         splitReason(pending.reason).tip
       }}</span>
+      <div v-if="pending.plan" class="plan">
+        <div v-for="line in pending.plan.lines" :key="line">{{ line }}</div>
+      </div>
     </div>
 
     <div v-for="{ side, summary: s } in books" :key="side" class="book">
@@ -844,6 +847,9 @@ onMounted(async () => {
               {{ splitReason(t.reason).text }}
               <div v-if="splitReason(t.reason).tip" class="reason-tip">
                 {{ splitReason(t.reason).tip }}
+              </div>
+              <div v-if="t.plan" class="plan">
+                <div v-for="line in t.plan.lines" :key="line">{{ line }}</div>
               </div>
             </td>
           </tr>
@@ -1155,6 +1161,10 @@ onMounted(async () => {
 }
 .reason .why {
   margin-bottom: 2px;
+  color: var(--text);
+}
+.plan {
+  margin-top: 4px;
   color: var(--text);
 }
 .reason-tip {

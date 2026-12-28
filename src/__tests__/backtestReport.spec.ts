@@ -209,6 +209,14 @@ describe('buildBacktestReport', () => {
     expect(t2!.profit_rate).toBeCloseTo(99 / 110 - 1, 6)
   })
 
+  it('压力位、认错位、盈亏比随开仓记录导出', () => {
+    const plan = { lines: ['压力位', '认错位', '盈亏比'], ratio: 0.5 }
+    const [buy, ...rest] = result.trades
+    const r = buildBacktestReport({ ...result, trades: [{ ...buy!, plan }, ...rest] }, klines)
+    expect(r.round_trips[0]!.entry.plan).toEqual(plan)
+    expect(r.round_trips[0]!.exit!.plan).toBeNull()
+  })
+
   it('逐日计算仓位、权益和回撤', () => {
     const d = report.daily
     expect(d.map((x) => x.position)).toEqual(['flat', 'long', 'long', 'flat', 'long', 'long'])

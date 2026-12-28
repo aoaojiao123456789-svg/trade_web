@@ -22,6 +22,7 @@ import {
   type RegimeFilter,
   REGIME_FILTER_LABELS,
   type TradeAction,
+  type TradePlan,
 } from '@/api/strategy'
 import { toUtcDate } from './format'
 import { compactDate, downloadJson } from './download'
@@ -46,6 +47,8 @@ interface TradeLeg {
   reason: string
   /** 信号日的策略指标（MA20/MA60/动态布林/ATR/RSI/MACD 等，TradingView 口径） */
   strategy_indicators: StrategyIndicators
+  /** 开仓时的压力位、认错位、盈亏比，平仓为 null */
+  plan: TradePlan | null
   /** 信号日的通用指标快照（MA5~60、MACD、KDJ、BOLL(20,2)，见 daily） */
   indicators: IndicatorSnapshot | null
 }
@@ -167,6 +170,7 @@ function leg(t: BacktestTrade, byTime: Map<number, KlineWithIndicators>): TradeL
     reason_code: t.reason_code,
     reason: t.reason,
     strategy_indicators: t.indicators,
+    plan: t.plan ?? null,
     indicators: snapshot(byTime.get(t.signal_time)),
   }
 }
@@ -427,6 +431,8 @@ export function buildBacktestReport(
       'books.summary.max_drawdown': '每日收盘权益相对历史最高点的最大回撤（负数）',
       'round_trips.max_favorable_rate': '持仓期间相对开仓价的最大浮盈，可判断是否平得太晚',
       'round_trips.max_adverse_rate': '持仓期间相对开仓价的最大浮亏，可判断止损是否合适',
+      'round_trips.entry.plan':
+        '开仓时的压力位（空单为支撑位）、认错位、盈亏比，按信号当天收盘价估算，仅供参考；ratio 为盈亏比，算不出时为 null',
       'round_trips.*.signal_date': '产生信号的日期；市价单在次日开盘成交，止损单在当日盘中成交',
       ...Object.fromEntries(
         result.indicator_labels.map((l) => [`strategy_indicators.${l.key}`, l.label]),

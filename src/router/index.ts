@@ -14,6 +14,11 @@ const router = createRouter({
       name: 'backtest',
       component: () => import('../views/BacktestView.vue'),
     },
+    {
+      path: '/positions',
+      name: 'positions',
+      component: () => import('../views/PositionsView.vue'),
+    },
   ],
 })
 
