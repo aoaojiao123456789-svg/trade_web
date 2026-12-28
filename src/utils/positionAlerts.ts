@@ -1,4 +1,4 @@
-import type { Position } from '@/api/position'
+import type { Position, PositionSignal } from '@/api/position'
 import { formatPercent, formatPrice, toUtcDate } from './format'
 
 export interface PositionAlert {
@@ -49,6 +49,30 @@ export function compareWithRule(p: Position): { text: string; diff: number | nul
     text: `按规则 ${toUtcDate(a.fill_time!)} 以 ${formatPrice(a.price)} 平仓，${formatPercent(a.profit_rate)}`,
     diff: p.profit_rate - a.profit_rate,
   }
+}
+
+export interface SignalGroup {
+  /** fresh 今天的信号，ongoing 持仓中、已连续多天的同一信号，past 过期或不做的 */
+  key: 'fresh' | 'ongoing' | 'past'
+  signals: PositionSignal[]
+}
+
+/**
+ * 信号分组，空的组不返回。showAdding 为 false 时不显示手里已有同方向持仓的信号。
+ * 持仓时同一信号常常连续很多天都成立，只在第一天放进 fresh；空仓时每天都算，因为任何一天都可以开仓
+ */
+export function groupSignals(signals: PositionSignal[], showAdding: boolean): SignalGroup[] {
+  const groups: SignalGroup[] = [
+    { key: 'fresh', signals: [] },
+    { key: 'ongoing', signals: [] },
+    { key: 'past', signals: [] },
+  ]
+  for (const s of signals) {
+    if (s.adding && !showAdding) continue
+    const at = s.status !== 'pending' ? 2 : s.adding && s.streak > 1 ? 1 : 0
+    groups[at]!.signals.push(s)
+  }
+  return groups.filter((g) => g.signals.length)
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')

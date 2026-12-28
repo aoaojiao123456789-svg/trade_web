@@ -15,8 +15,12 @@ export interface PositionSignal {
   skip_id: number
   /** 次日开盘价，补录时参考；次日还没收盘时为 null */
   next_open: number | null
-  /** 该方向已有持仓 */
-  holding: boolean
+  /** 该方向已有持仓，再做就是加仓 */
+  adding: boolean
+  /** 加仓时的历史表现，仅 adding 时有 */
+  add_note: string
+  /** 同一类信号连续出现的第几天，从 1 开始 */
+  streak: number
   tip: string
 }
 
@@ -70,6 +74,19 @@ export interface Position {
   hold_rate: number | null
 }
 
+/** 同方向各笔持仓的合计 */
+export interface PositionTotal {
+  side: Side
+  count: number
+  quantity: number
+  avg_price: number
+  cost: number
+  profit: number
+  profit_rate: number
+  /** 全部按各自止损价平仓的盈亏，通常为负 */
+  stop_profit: number
+}
+
 export interface PositionsResult {
   symbol: string
   /** 最近一根已收盘日线的开盘时间，0 为没有数据 */
@@ -79,7 +96,10 @@ export interface PositionsResult {
   fee_rate: number
   /** 新的在前 */
   signals: PositionSignal[]
+  /** 同方向可以有多笔，各自跟踪 */
   holding: Position[]
+  /** 多单、空单分开合计 */
+  totals: PositionTotal[]
   /** 新的在前 */
   closed: Position[]
   entry_types: Record<ReasonCode, EntryType>

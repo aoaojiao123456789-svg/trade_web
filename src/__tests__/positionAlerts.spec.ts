@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { Position } from '@/api/position'
+import type { Position, PositionSignal } from '@/api/position'
 import {
   compareWithRule,
   fromLocalInput,
+  groupSignals,
   positionAlerts,
   toLocalInput,
 } from '@/utils/positionAlerts'
@@ -70,6 +71,40 @@ describe('compareWithRule', () => {
     const r = compareWithRule(position({ status: 'closed', hold_rate: 0.024 }))
     expect(r.diff).toBeNull()
     expect(r.text).toContain('按最近收盘算 +2.40%')
+  })
+})
+
+describe('groupSignals', () => {
+  const signal = (extra: Partial<PositionSignal>): PositionSignal => ({
+    side: 'long',
+    code: 'bull_trend_entry',
+    reason: '',
+    signal_time: day('2026-12-27'),
+    plan: null,
+    status: 'pending',
+    skip_id: 0,
+    next_open: null,
+    adding: false,
+    add_note: '',
+    streak: 1,
+    tip: '',
+    ...extra,
+  })
+  const keys = (signals: PositionSignal[], show: boolean) =>
+    groupSignals(signals, show).map((g) => `${g.key}:${g.signals.length}`)
+  const all = [
+    signal({ adding: true }),
+    signal({ adding: true, streak: 5 }),
+    signal({ side: 'short', streak: 5 }),
+    signal({ status: 'expired', adding: true, streak: 4 }),
+    signal({ status: 'skipped' }),
+  ]
+
+  it('持仓时连续多天的信号单独收起，空仓时仍算今天的信号', () => {
+    expect(keys(all, true)).toEqual(['fresh:2', 'ongoing:1', 'past:2'])
+  })
+  it('关掉开关后不显示加仓信号', () => {
+    expect(keys(all, false)).toEqual(['fresh:1', 'past:1'])
   })
 })
 

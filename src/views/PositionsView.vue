@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   changePosition,
   fetchPositions,
@@ -13,6 +13,7 @@ import { formatPercent, formatPrice, toUtcDate } from '@/utils/format'
 import {
   compareWithRule,
   fromLocalInput,
+  groupSignals,
   positionAlerts,
   toLocalInput,
   toLocalText,
@@ -33,8 +34,21 @@ const form = reactive({ key: '', time: '', price: '', quantity: '', note: '', er
 const signalKey = (s: PositionSignal) => `open-${s.side}-${s.signal_time}`
 const closeKey = (p: Position) => `close-${p.id}`
 
-const pending = computed(() => data.value?.signals.filter((s) => s.status === 'pending') ?? [])
-const past = computed(() => data.value?.signals.filter((s) => s.status !== 'pending') ?? [])
+// 手里有同方向持仓时要不要提示新信号，记在浏览器里，默认提示
+const ADDING_KEY = 'positions.showAdding'
+const showAdding = ref(localStorage.getItem(ADDING_KEY) !== '0')
+watch(showAdding, (v) => {
+  localStorage.setItem(ADDING_KEY, v ? '1' : '0')
+  if (form.key.startsWith('open-')) form.key = ''
+})
+const groups = computed(() => groupSignals(data.value?.signals ?? [], showAdding.value))
+const hasFresh = computed(() => groups.value.some((g) => g.key === 'fresh'))
+const hiddenCount = computed(() =>
+  showAdding.value
+    ? 0
+    : (data.value?.signals.filter((s) => s.adding && s.status === 'pending').length ?? 0),
+)
+const totals = computed(() => data.value?.totals.filter((t) => t.count > 1) ?? [])
 // 多单、空单各算各的，不合计
 const stats = computed(() =>
   (['long', 'short'] as Side[]).flatMap((side) => {
@@ -157,6 +171,24 @@ onMounted(load)
       <p v-if="!data.holding.length" class="panel pad muted">
         现在没有持仓。买入后在下面的信号里点「我买了」，才会算作持仓。
       </p>
+      <div v-for="t in totals" :key="t.side" class="panel card total">
+        <div class="row">
+          <span class="tag" :class="t.side">{{ SIDE_LABELS[t.side] }}合计</span>
+          <span>
+            {{ t.count }} 笔，共 {{ Number(t.quantity.toFixed(8)) }} BTC，平均成本
+            <b>{{ formatPrice(t.avg_price) }}</b
+            >，投入 {{ formatPrice(t.cost) }}
+          </span>
+          <span class="profit" :class="signClass(t.profit)">
+            浮动盈亏 {{ signed(t.profit) }}（{{ formatPercent(t.profit_rate) }}）
+          </span>
+        </div>
+        <div>
+          如果全部在各自的止损价平仓：<b :class="signClass(t.stop_profit)">{{
+            signed(t.stop_profit)
+          }}</b>
+        </div>
+      </div>
       <article v-for="p in data.holding" :key="p.id" class="panel card">
         <div class="row">
           <span class="tag" :class="p.side">{{ SIDE_LABELS[p.side] }}</span>
@@ -237,25 +269,41 @@ onMounted(load)
         </div>
       </article>
 
-      <h2>今天的信号</h2>
-      <p v-if="!pending.length" class="panel pad muted">
+      <div class="section-head">
+        <h2>今天的信号</h2>
+        <label class="switch" title="关掉后，手里有多单时不显示新的多单信号，空单也一样">
+          <input v-model="showAdding" type="checkbox" />
+          持仓时也提示新信号
+        </label>
+      </div>
+      <p v-if="!hasFresh" class="panel pad muted">
         {{ toUtcDate(data.as_of) }} 收盘没有新的开仓信号。
+        <template v-if="hiddenCount">有 {{ hiddenCount }} 个加仓信号没有显示。</template>
       </p>
-      <template v-for="group in [pending, past]" :key="group === pending ? 'pending' : 'past'">
-        <component :is="group === pending ? 'div' : 'details'" v-if="group.length" class="signals">
-          <summary v-if="group === past">
-            最近 30 天没有确认的信号（{{ past.length }}），可以补录
+      <template v-for="group in groups" :key="group.key">
+        <component :is="group.key === 'fresh' ? 'div' : 'details'" class="signals">
+          <summary v-if="group.key === 'ongoing'">
+            信号仍在持续（{{ group.signals.length }}），不是新出现的
           </summary>
-          <article v-for="s in group" :key="signalKey(s)" class="panel card">
+          <summary v-else-if="group.key === 'past'">
+            最近 30 天没有确认的信号（{{ group.signals.length }}），可以补录
+          </summary>
+          <article v-for="s in group.signals" :key="signalKey(s)" class="panel card">
             <div class="row">
               <span class="tag" :class="s.side">{{ SIDE_LABELS[s.side] }}</span>
               <strong>{{ typeLabel(s.code) }}</strong>
               <span class="muted">{{ toUtcDate(s.signal_time) }} 收盘出现</span>
+              <span v-if="s.streak > 1" class="muted">连续第 {{ s.streak }} 天</span>
               <span class="status" :class="s.status">{{ STATUS_LABELS[s.status] }}</span>
             </div>
             <p class="muted">{{ splitReason(s.reason).text }}</p>
             <div v-if="splitReason(s.reason).tip" class="alert touch">
               {{ splitReason(s.reason).tip }}
+            </div>
+            <div v-if="s.adding" class="alert touch">
+              ⚠ {{ s.status === 'pending' ? '你已有' : '当时已有' }}{{ SIDE_LABELS[s.side] }}，再{{
+                openVerb(s.side)
+              }}就是加仓。{{ s.add_note }}
             </div>
             <div v-if="s.tip" class="alert touch">⚠ {{ s.tip }}</div>
             <ul v-if="s.plan" class="levels">
@@ -295,10 +343,7 @@ onMounted(load)
               <span v-if="form.error" class="error-text">{{ form.error }}</span>
             </form>
             <div v-else class="actions">
-              <span v-if="s.holding" class="muted">
-                手里已有{{ SIDE_LABELS[s.side] }}，先记录平仓才能再{{ openVerb(s.side) }}
-              </span>
-              <button v-else class="btn primary" :disabled="saving" @click="startOpen(s)">
+              <button class="btn primary" :disabled="saving" @click="startOpen(s)">
                 {{ s.status === 'pending' ? '' : '补录：' }}我{{
                   s.side === 'long' ? '买' : '开空'
                 }}了
@@ -521,6 +566,23 @@ h2 {
   margin-left: 6px;
   padding: 0 8px;
   font-size: 12px;
+}
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+}
+.switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.total {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
 }
 .signals {
   display: flex;
