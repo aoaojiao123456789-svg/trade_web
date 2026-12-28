@@ -12,8 +12,10 @@ import {
   reasonLabel,
   SIDE_LABELS,
   sideOf,
+  splitReason,
   type BacktestResult,
   type Direction,
+  type ReasonCode,
   type RegimeFilter,
   type BookSide,
   type CapitalMode,
@@ -23,7 +25,7 @@ import {
 } from '@/api/strategy'
 import { fetchDailyKlineIndicators, type KlineWithIndicators } from '@/api/kline'
 import { buildBacktestReport, exportReportJson } from '@/utils/backtestReport'
-import { commonRules, ruleRows } from '@/utils/strategyRules'
+import { commonRules, ruleRows, setupOptions } from '@/utils/strategyRules'
 import { formatPercent, formatPrice, toUtcDate, utcDateToMs } from '@/utils/format'
 
 const route = useRoute()
@@ -95,10 +97,24 @@ const supportsRegime = (r: RegimeFilter) =>
 const regime = computed<RegimeFilter>(() =>
   supportsRegime(wantedRegime.value) ? wantedRegime.value : 'all',
 )
-// 本次回测会用到的账：牛市阶段只做多、熊市阶段只做空
+// 单子类型筛选，可多选（记录在地址栏 ?setup=，逗号分隔）。后端只开选中的几类单子并重新回测；
+// 与阶段、方向筛选冲突的不算，一类都不剩时为全部
+const wantedSetups = ref<ReasonCode[]>(String(route.query.setup ?? '').split(','))
+const setups = computed(() =>
+  setupOptions(strategyInfo.value?.setups, regime.value, direction.value),
+)
+const pickedSetups = computed(() =>
+  setups.value.filter((s) => s.available && wantedSetups.value.includes(s.code)),
+)
+const isPicked = (code: ReasonCode) => pickedSetups.value.some((s) => s.code === code)
+// 本次回测会用到的账：牛市阶段只做多、熊市阶段只做空，筛选了单子类型时只有选中的方向
 const usesSide = (side: Side) => {
   const other = side === 'long' ? 'short' : 'long'
-  return direction.value !== other && !conflicts(regime.value, side)
+  return (
+    direction.value !== other &&
+    !conflicts(regime.value, side) &&
+    (!pickedSetups.value.length || pickedSetups.value.some((s) => s.side === side))
+  )
 }
 // 当前策略各开关的取值
 const options = ref<Record<string, boolean>>({})
@@ -199,6 +215,18 @@ function selectRegime(r: RegimeFilter) {
   load()
 }
 
+function setSetups(codes: ReasonCode[]) {
+  wantedSetups.value = codes
+  router.replace({ query: { ...route.query, setup: codes.join(',') || undefined } })
+  load()
+}
+
+/** 选中或取消一类单子；全部取消即为全部单子 */
+function toggleSetup(code: ReasonCode) {
+  const codes = pickedSetups.value.map((s) => s.code)
+  setSetups(isPicked(code) ? codes.filter((c) => c !== code) : [...codes, code])
+}
+
 async function load() {
   if (!strategyId.value) return
   if (startDate.value && endDate.value && startDate.value > endDate.value) {
@@ -254,6 +282,7 @@ async function load() {
           shortRate: shortRatePercent.value / 100,
           direction: direction.value,
           regime: regime.value,
+          setups: pickedSetups.value.map((s) => s.code),
           strategyId: strategyId.value,
           options: Object.keys(options.value).filter((k) => options.value[k]),
         },
@@ -506,6 +535,37 @@ onMounted(async () => {
           </button>
         </div>
       </div>
+      <div v-if="setups.length" class="field">
+        <span class="field-label">单子类型（可多选）</span>
+        <div class="directions" role="group" aria-label="单子类型">
+          <button
+            type="button"
+            class="btn"
+            :class="{ active: !pickedSetups.length }"
+            :aria-pressed="!pickedSetups.length"
+            @click="pickedSetups.length && setSetups([])"
+          >
+            全部单子
+          </button>
+          <button
+            v-for="s in setups"
+            :key="s.code"
+            type="button"
+            class="btn"
+            :class="{ active: isPicked(s.code) }"
+            :aria-pressed="isPicked(s.code)"
+            :disabled="!s.available"
+            :title="
+              s.available
+                ? '点一下选中，再点一下取消，可同时选几类；只开选中的单子并重新回测，平仓规则不变'
+                : '当前的阶段或多空筛选下没有这类单子'
+            "
+            @click="toggleSetup(s.code)"
+          >
+            {{ s.label }}
+          </button>
+        </div>
+      </div>
       <div
         v-for="o in strategyInfo?.options ?? []"
         :key="o.key"
@@ -628,7 +688,10 @@ onMounted(async () => {
         <span class="entry-type">{{ entryType(result!.entry_types, pending)!.label }}</span>
         {{ entryType(result!.entry_types, pending)!.why }}
       </span>
-      <span class="muted">{{ pending.reason }}</span>
+      <span class="muted">{{ splitReason(pending.reason).text }}</span>
+      <span v-if="splitReason(pending.reason).tip" class="reason-tip">{{
+        splitReason(pending.reason).tip
+      }}</span>
     </div>
 
     <div v-for="{ side, summary: s } in books" :key="side" class="book">
@@ -778,7 +841,10 @@ onMounted(async () => {
                 <span class="entry-type">{{ entryType(result?.entry_types, t)!.label }}</span>
                 {{ entryType(result?.entry_types, t)!.why }}
               </div>
-              {{ t.reason }}
+              {{ splitReason(t.reason).text }}
+              <div v-if="splitReason(t.reason).tip" class="reason-tip">
+                {{ splitReason(t.reason).tip }}
+              </div>
             </td>
           </tr>
           <tr v-if="!loading && !error && trades.length === 0">
@@ -949,6 +1015,7 @@ onMounted(async () => {
 }
 .directions {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 .directions .btn {
@@ -1089,6 +1156,10 @@ onMounted(async () => {
 .reason .why {
   margin-bottom: 2px;
   color: var(--text);
+}
+.reason-tip {
+  font-weight: 600;
+  color: color-mix(in srgb, #f59e0b 75%, var(--text));
 }
 .entry-type {
   display: inline-block;

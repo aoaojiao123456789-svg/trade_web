@@ -1,3 +1,4 @@
+import { setupLabel } from './strategyRules'
 import type { KlineWithIndicators } from '@/api/kline'
 import {
   isEntry,
@@ -133,6 +134,8 @@ export interface BacktestReport {
       direction: Direction
       capital_mode: CapitalMode
       regime: RegimeFilter
+      /** 只开这几类单子，空为不限 */
+      setups: ReasonCode[]
       options: Record<string, boolean>
     }
     /** 复刻说明、与原脚本的差异 */
@@ -376,7 +379,7 @@ export function buildBacktestReport(
         `信号在K线收盘时产生，市价单在次日开盘价成交（与 TradingView 一致）；开平各收 ${result.summary.fee_rate} 手续费，所有收益/权益均为扣费后净值；未计滑点`,
         'strategy_indicators 为策略自身使用的 TradingView 口径指标（字段见 strategy.indicator_labels），MACD 柱 delta = MACD - signal',
         'daily 及 indicators 为通用指标：MACD 柱为国内口径 2*(DIF-DEA)，BOLL(20,2) 为固定 2 倍标准差',
-        `交易方向：${{ both: '多空都做', long: '只做多', short: '只做空' }[result.direction]}；市场阶段：${REGIME_FILTER_LABELS[result.regime]}${result.regime === 'all' ? '' : '（只在该阶段开仓，平仓规则不变，可能在其他阶段平仓）'}；止损：${result.stop_loss ? `${+(result.stop_loss * 100).toFixed(3)}%` : '无'}；空单按 1 倍、不加杠杆计算，资金费率每 8 小时 ${+(result.summary.funding_rate * 100).toFixed(4)}%（固定值，正数空单收钱、负数付钱），${result.summary.short_rate ? `借币年利率 ${+(result.summary.short_rate * 100).toFixed(3)}%，每天计息、平仓时扣除` : '未计借币利息'}`,
+        `交易方向：${{ both: '多空都做', long: '只做多', short: '只做空' }[result.direction]}；市场阶段：${REGIME_FILTER_LABELS[result.regime]}${result.regime === 'all' ? '' : '（只在该阶段开仓，平仓规则不变，可能在其他阶段平仓）'}；单子类型：${setupLabel(result.setups, result.entry_types)}；止损：${result.stop_loss ? `${+(result.stop_loss * 100).toFixed(3)}%` : '无'}；空单按 1 倍、不加杠杆计算，资金费率每 8 小时 ${+(result.summary.funding_rate * 100).toFixed(4)}%（固定值，正数空单收钱、负数付钱），${result.summary.short_rate ? `借币年利率 ${+(result.summary.short_rate * 100).toFixed(3)}%，每天计息、平仓时扣除` : '未计借币利息'}`,
         result.capital_mode === 'shared'
           ? '多单和空单共用一笔资金轮流用，同时只持有一笔，盈利一起复利；汇总见 books 和 daily.books'
           : '多单和空单是两本独立的账，各用自己的初始资金，互不影响：收益率、胜率、回撤都各算各的（见 books 和 daily.books），不合计',
@@ -395,6 +398,7 @@ export function buildBacktestReport(
         direction: result.direction,
         capital_mode: result.capital_mode,
         regime: result.regime,
+        setups: result.setups ?? [],
         options: result.options,
       },
       notes: result.notes,

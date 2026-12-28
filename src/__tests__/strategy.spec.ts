@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest'
-import { buyRegimeTag, entryType, type BacktestTrade, type RegimeSegment } from '@/api/strategy'
+import {
+  buyRegimeTag,
+  entryType,
+  splitReason,
+  type BacktestTrade,
+  type RegimeSegment,
+} from '@/api/strategy'
 
 const segment = (regime: RegimeSegment['regime'], start: number, end: number): RegimeSegment => ({
   regime,
@@ -54,5 +60,17 @@ describe('buyRegimeTag', () => {
   it('数据不足或没有阶段数据时不标注', () => {
     expect(buyRegimeTag(buy(0), regimes)).toBe('')
     expect(buyRegimeTag(buy(2), [])).toBe('')
+  })
+})
+
+describe('splitReason', () => {
+  it('把缩量提醒拆成单独一段', () => {
+    expect(splitReason('EMA5 上穿 EMA20。⚠ 缩量提醒：小心假突破')).toEqual({
+      text: 'EMA5 上穿 EMA20',
+      tip: '⚠ 缩量提醒：小心假突破',
+    })
+  })
+  it('没有提醒时原样返回', () => {
+    expect(splitReason('EMA5 上穿 EMA20')).toEqual({ text: 'EMA5 上穿 EMA20', tip: '' })
   })
 })

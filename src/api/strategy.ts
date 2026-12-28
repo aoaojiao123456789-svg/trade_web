@@ -68,6 +68,8 @@ export interface StrategyInfo {
   warmup_bars: number
   /** 支持的方向 */
   directions: Direction[]
+  /** 可以单独筛选回测的各类单子，按阶段分组；不支持筛选的策略为空 */
+  setups: RuleGroup[] | null
 }
 
 /** 一类单子的开仓、平仓规则 */
@@ -240,6 +242,8 @@ export interface BacktestResult {
   direction: Direction
   /** 本次回测只在该市场阶段开仓，all 为不限 */
   regime: RegimeFilter
+  /** 本次回测只开这几类单子（开仓原因代码），空为不限 */
+  setups: ReasonCode[]
   /** 止损比例，0 表示不止损 */
   stop_loss: number
   /** 区间内的市场阶段，按时间升序 */
@@ -262,6 +266,8 @@ export interface BacktestQuery extends DailyKlineQuery {
   direction?: Direction
   /** 只在该市场阶段开仓，默认不限 */
   regime?: RegimeFilter
+  /** 只开这几类单子，空为不限 */
+  setups?: ReasonCode[]
   /** 止损比例，0 为不止损，默认由后端决定 */
   stopLoss?: number
   /** 做空资金费率（每 8 小时），正数空单收钱、负数付钱，默认由后端决定 */
@@ -285,6 +291,7 @@ export function fetchBacktest(query: BacktestQuery, signal?: AbortSignal) {
   if (query.feeRate !== undefined) extra.fee_rate = String(query.feeRate)
   if (query.direction) extra.direction = query.direction
   if (query.regime) extra.regime = query.regime
+  if (query.setups?.length) extra.setup = query.setups.join(',')
   if (query.stopLoss !== undefined) extra.stop_loss = String(query.stopLoss)
   if (query.fundingRate !== undefined) extra.funding_rate = String(query.fundingRate)
   if (query.shortRate !== undefined) extra.short_rate = String(query.shortRate)
@@ -321,4 +328,11 @@ export function entryType(
 /** 原因代码的中文标签，未知代码原样返回 */
 export function reasonLabel(labels: Record<ReasonCode, string>, code: ReasonCode) {
   return labels[code] ?? code
+}
+
+/** 把原因文字末尾的「⚠ 提醒」拆出来，便于单独一行醒目显示；没有提醒时 tip 为空 */
+export function splitReason(reason: string) {
+  const at = reason.indexOf('⚠')
+  if (at < 0) return { text: reason, tip: '' }
+  return { text: reason.slice(0, at).replace(/。\s*$/, ''), tip: reason.slice(at) }
 }

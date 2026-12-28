@@ -83,6 +83,7 @@ const baseResult: Omit<BacktestResult, 'books'> = {
   pending_signals: [],
   direction: 'both',
   regime: 'all',
+  setups: [],
   stop_loss: 0,
   regimes: [
     {

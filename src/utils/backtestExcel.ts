@@ -1,4 +1,4 @@
-import { commonRules, ruleRows } from './strategyRules'
+import { commonRules, ruleRows, setupLabel } from './strategyRules'
 import type { Row } from 'write-excel-file/browser'
 import {
   ACTION_LABELS,
@@ -46,6 +46,7 @@ function summarySheet(r: BacktestReport): SheetDef {
       { separate: '多空各自独立', shared: '多空共用一笔资金' }[r.strategy.params.capital_mode],
     ],
     ['市场阶段筛选', REGIME_FILTER_LABELS[r.strategy.params.regime]],
+    ['单子类型筛选', setupLabel(r.strategy.params.setups, r.strategy.entry_types)],
     ['成交说明', r.strategy.rules.execution],
     [
       '策略开关',

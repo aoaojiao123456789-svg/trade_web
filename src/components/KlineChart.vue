@@ -23,6 +23,7 @@ import {
   buyRegimeTag,
   entryType,
   isEntry,
+  splitReason,
   type BacktestTrade,
   type EntryType,
   type ReasonCode,
@@ -401,7 +402,10 @@ watch(subIndicator, buildSub)
             <b>{{ entryType(entryTypes, t)!.label }}</b
             >：{{ entryType(entryTypes, t)!.why }}
           </span>
-          <span class="reason">{{ t.reason }}</span>
+          <span class="reason">{{ splitReason(t.reason).text }}</span>
+          <span v-if="splitReason(t.reason).tip" class="reason-tip">{{
+            splitReason(t.reason).tip
+          }}</span>
         </div>
         <div v-if="mainLegend.length" class="legend-row">
           <span class="name">{{ mainIndicator === 'BOLL' ? 'BOLL(20,2)' : 'MA' }}</span>
@@ -509,6 +513,10 @@ watch(subIndicator, buildSub)
 }
 .trade-row {
   align-items: center;
+}
+.reason-tip {
+  font-weight: 600;
+  color: color-mix(in srgb, #f59e0b 75%, var(--text));
 }
 .trade-row .reason {
   color: var(--text);
