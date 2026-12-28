@@ -22,13 +22,11 @@ import {
   ACTION_LABELS,
   buyRegimeTag,
   entryType,
-  heldExitLines,
-  heldOutcomeText,
   isEntry,
   splitReason,
   type BacktestTrade,
+  type ClosePoint,
   type EntryType,
-  type HeldExit,
   type HeldSignal,
   type ReasonCode,
   type RegimeSegment,
@@ -56,8 +54,10 @@ const props = defineProps<{
   klines: KlineWithIndicators[]
   /** 回测买卖记录，传入后在K线上标记买卖点 */
   trades?: BacktestTrade[]
-  /** 持仓期间新出现的开仓信号，传入后可在图上用灰色圆点标出，按规则的卖点用灰色箭头，与真正成交的箭头区分 */
+  /** 持仓期间新出现的开仓信号，传入后可在图上用灰色圆点标出，与真正成交的箭头区分 */
   heldSignals?: HeldSignal[]
+  /** 满足平仓规则但没有成交的日子，传入后可在图上用灰色箭头标出 */
+  closePoints?: ClosePoint[]
   /** 市场阶段，传入后在开仓标记上标注开仓时所处的阶段 */
   regimes?: RegimeSegment[]
   /** 开仓类型，传入后在开仓标记和图例上标注，如「超跌单」 */
@@ -113,6 +113,11 @@ const HELD_KEY = 'backtest.showHeld'
 const showHeld = ref(localStorage.getItem(HELD_KEY) !== '0')
 const heldSignals = computed(() => (showHeld.value ? (props.heldSignals ?? []) : []))
 
+// 是否显示没有成交的卖点，同样记在浏览器里
+const CLOSE_KEY = 'backtest.showClosePoints'
+const showClose = ref(localStorage.getItem(CLOSE_KEY) !== '0')
+const closePoints = computed(() => (showClose.value ? (props.closePoints ?? []) : []))
+
 const container = ref<HTMLDivElement>()
 const chart = shallowRef<IChartApi>()
 const candleSeries = shallowRef<ISeriesApi<'Candlestick'>>()
@@ -139,8 +144,8 @@ const legendTrades = computed(() =>
 const legendHeld = computed(() =>
   heldSignals.value.filter((h) => h.signal_time === legend.value?.start_time),
 )
-const legendHeldExits = computed(() =>
-  heldSignals.value.filter((h) => h.exit?.signal_time === legend.value?.start_time),
+const legendClose = computed(() =>
+  closePoints.value.filter((x) => x.signal_time === legend.value?.start_time),
 )
 const mainLegend = computed(() =>
   mainIndicator.value === 'NONE' ? [] : MAIN_LINES[mainIndicator.value],
@@ -225,7 +230,7 @@ function buildSub() {
 // 开仓附带开仓类型（竖排），再往外一行是当时的市场阶段；平仓附带本笔收益率
 // 竖排文字，避免和旁边的标记叠在一起。标记文字不支持换行，但同一天的标记会依次向外叠放，
 // 所以一个字一个标记；size 为 0 时只画文字，在K线上方时倒着放
-function verticalText(base: SeriesMarker<Time>, text: string | string[]): SeriesMarker<Time>[] {
+function verticalText(base: SeriesMarker<Time>, text: string): SeriesMarker<Time>[] {
   const chars = [...text]
   if (base.position === 'aboveBar') chars.reverse()
   return chars.map((c) => ({ ...base, size: 0, text: c }))
@@ -243,29 +248,21 @@ function heldMarkers(h: HeldSignal): SeriesMarker<Time>[] {
   return [{ ...base, size: 0.6 }, ...verticalText(base, label)]
 }
 
-// 跟了这些信号后按规则的卖点：灰色箭头，位置与真正的平仓一致。同一天的合成一个，写笔数
-function heldExitMarkers(): SeriesMarker<Time>[] {
-  const days = new Map<string, HeldExit[]>()
-  for (const { exit } of heldSignals.value) {
-    if (!exit) continue
-    const key = `${exit.signal_time}-${exit.action}`
-    days.set(key, [...(days.get(key) ?? []), exit])
+// 没有成交的卖点：灰色箭头，位置和文字与真正的平仓一致
+function closeMarker(x: ClosePoint): SeriesMarker<Time> {
+  const cover = x.action === 'cover'
+  return {
+    time: (x.signal_time / 1000) as UTCTimestamp,
+    position: cover ? 'belowBar' : 'aboveBar',
+    shape: cover ? 'arrowUp' : 'arrowDown',
+    color: HELD_COLOR,
+    size: 0.6,
+    text: cover ? '平' : '卖',
   }
-  return [...days.values()].flatMap((exits) => {
-    const { action, signal_time } = exits[0]!
-    const cover = action === 'cover'
-    const base = {
-      time: (signal_time / 1000) as UTCTimestamp,
-      position: cover ? 'belowBar' : 'aboveBar',
-      shape: cover ? 'arrowUp' : 'arrowDown',
-      color: HELD_COLOR,
-    } as const
-    return [{ ...base, size: 0.6 }, ...verticalText(base, heldExitLines(exits))]
-  })
 }
 
 function renderMarkers() {
-  const held = [...heldSignals.value.flatMap(heldMarkers), ...heldExitMarkers()]
+  const held = [...heldSignals.value.flatMap(heldMarkers), ...closePoints.value.map(closeMarker)]
   const list = [...(props.trades ?? [])].flatMap<SeriesMarker<Time>>((t) => {
     const time = (t.signal_time / 1000) as UTCTimestamp
     const up = t.action === 'buy' || t.action === 'cover'
@@ -386,7 +383,8 @@ defineExpose({ focusTime })
 
 watch(() => props.klines, render)
 watch([() => props.trades, () => props.regimes, () => props.entryTypes], renderMarkers)
-watch(heldSignals, renderMarkers)
+watch([heldSignals, closePoints], renderMarkers)
+watch(showClose, (v) => localStorage.setItem(CLOSE_KEY, v ? '1' : '0'))
 watch(showHeld, (v) => localStorage.setItem(HELD_KEY, v ? '1' : '0'))
 watch(mainIndicator, buildMain)
 watch(subIndicator, buildSub)
@@ -422,10 +420,21 @@ watch(subIndicator, buildSub)
       <label
         v-if="props.heldSignals"
         class="switch held-switch"
-        title="手里有单子时又新出现的开仓信号，当时没有买卖，不算进收益；连续多天的只标第一天。灰色箭头是假如当时跟了，按规则该卖的那天"
+        title="手里有单子时又新出现的开仓信号，当时没有买卖，不算进收益；连续多天的只标第一天"
       >
         <input v-model="showHeld" type="checkbox" />
-        <span class="dot"></span>持仓时的新信号和卖点（{{ props.heldSignals.length }} 次，不算收益）
+        <span class="dot"></span>持仓时的新信号（{{ props.heldSignals.length }} 次，不算收益）
+      </label>
+      <label
+        v-if="props.closePoints"
+        class="switch held-switch"
+        title="当天收盘满足了卖出（平空）规则，不管手里有没有单子；连续多天的只标第一天。止损、到布林中轨或上轨等要看具体单子的不在这里"
+      >
+        <input v-model="showClose" type="checkbox" />
+        <span class="arrow">↓</span>卖点和平空点（{{
+          props.closePoints.length
+        }}
+        次，没有成交，不算收益）
       </label>
     </div>
 
@@ -512,28 +521,17 @@ watch(subIndicator, buildSub)
             <template v-if="h.plan">
               <span v-for="line in h.plan.lines" :key="line" class="reason">{{ line }}</span>
             </template>
-            <span class="reason">{{ heldOutcomeText(h) }}</span>
           </div>
-          <div
-            v-for="h in legendHeldExits"
-            :key="`exit-${h.signal_time}-${h.reason_code}`"
-            class="legend-row trade-row"
-          >
-            <span class="tag held">{{ ACTION_LABELS[h.exit!.action] }}（没有成交）</span>
-            <span>
-              {{ toUtcDate(h.signal_time) }} 的{{
-                entryType(entryTypes, h)?.label ?? '信号'
-              }}如果跟了
-            </span>
+          <div v-for="x in legendClose" :key="x.action" class="legend-row trade-row">
+            <span class="tag held">{{ x.action === 'cover' ? '平空点' : '卖点' }}</span>
             <span
-              v-if="h.exit!.profit_rate !== null"
-              :class="h.exit!.profit_rate >= 0 ? 'up' : 'down'"
+              >{{ x.action === 'cover' ? '手里有空单' : '手里有多单' }}可以考虑{{
+                ACTION_LABELS[x.action]
+              }}</span
             >
-              {{ formatPercent(h.exit!.profit_rate) }}
-            </span>
-            <span class="reason">{{ splitReason(h.exit!.reason).text }}</span>
+            <span class="reason">{{ x.reason }}</span>
           </div>
-          <span v-if="!legendTrades.length && !legendHeld.length && !legendHeldExits.length">
+          <span v-if="!legendTrades.length && !legendHeld.length && !legendClose.length">
             鼠标移到有标记的那天，这里显示买卖原因
           </span>
         </div>
@@ -592,6 +590,9 @@ watch(subIndicator, buildSub)
   height: 8px;
   border-radius: 50%;
   background: #8a93a6;
+}
+.arrow {
+  color: #8a93a6;
 }
 .tag.held {
   color: var(--text-muted);

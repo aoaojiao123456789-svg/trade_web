@@ -757,6 +757,7 @@ onMounted(async () => {
         :klines="klines"
         :trades="trades"
         :held-signals="result?.held_signals"
+        :close-points="result?.close_points"
         :regimes="regimes"
         :entry-types="result?.entry_types"
       />

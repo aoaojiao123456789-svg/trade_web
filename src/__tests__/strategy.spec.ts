@@ -2,12 +2,8 @@ import { describe, it, expect } from 'vitest'
 import {
   buyRegimeTag,
   entryType,
-  heldExitLines,
-  heldOutcomeText,
   splitReason,
   type BacktestTrade,
-  type HeldExit,
-  type HeldSignal,
   type RegimeSegment,
 } from '@/api/strategy'
 
@@ -76,33 +72,5 @@ describe('splitReason', () => {
   })
   it('没有提醒时原样返回', () => {
     expect(splitReason('EMA5 上穿 EMA20')).toEqual({ text: 'EMA5 上穿 EMA20', tip: '' })
-  })
-})
-
-describe('持仓期间信号的卖点', () => {
-  const exit = (profit_rate: number | null, action = 'sell') =>
-    ({
-      action,
-      profit_rate,
-      time: profit_rate === null ? null : Date.UTC(2026, 0, 2),
-      price: profit_rate === null ? null : 100,
-    }) as HeldExit
-  const held = (h: Partial<HeldSignal>) => heldOutcomeText({ action: 'buy', ...h } as HeldSignal)
-
-  it('同一天的几个卖点合成一段文字', () => {
-    expect(heldExitLines([exit(0.052)])).toEqual(['卖', '+5%'])
-    expect(heldExitLines([exit(-0.001)])).toEqual(['卖', '0%'])
-    expect(heldExitLines([exit(0.08, 'cover'), exit(-0.02, 'cover')])).toEqual(['平', '2笔'])
-    expect(heldExitLines([exit(null)])).toEqual(['卖'])
-  })
-  it('说明如果跟了会怎样', () => {
-    expect(held({ exit: exit(0.05) })).toBe('如果跟了：2026-01-02 以 100.00 卖出，+5.00%')
-    expect(held({ exit: exit(null), hold_rate: 0.01 })).toBe(
-      '如果跟了：下一个交易日开盘卖出，到最后一天收盘 +1.00%',
-    )
-    expect(held({ action: 'short', hold_rate: -0.01 })).toBe(
-      '如果跟了：还没到平空的时候，到最后一天收盘 -1.00%',
-    )
-    expect(held({})).toBe('如果跟了：还没成交')
   })
 })

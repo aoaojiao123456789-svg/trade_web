@@ -82,6 +82,7 @@ const baseResult: Omit<BacktestResult, 'books'> = {
   end_time: T0 + 5 * DAY,
   pending_signals: [],
   held_signals: [],
+  close_points: [],
   direction: 'both',
   regime: 'all',
   setups: [],
